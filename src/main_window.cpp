@@ -806,9 +806,6 @@ void MainWindow::buildTree() {
 
     if (isEffect_ && !effect_.emitters.empty()) {
         // Effect mode: each emitter gets its own subtree
-        static const char* facingNames[] = {
-            "Camera Billboard", "World X", "World Y", "World Z", "Emitter", "Radial"
-        };
 
         for (size_t i = 0; i < effect_.emitters.size(); ++i) {
             auto& ee = effect_.emitters[i];
@@ -824,22 +821,30 @@ void MainWindow::buildTree() {
             addFloat(props, "Position Y", ee.transform[13]);
             addFloat(props, "Position Z", ee.transform[14]);
             if (ee.time > 0)
-                addReadonly(props, "Start Delay (TIME)", QString::number(static_cast<double>(ee.time), 'f', 3) + " s");
+                addReadonly(props, "Trail Detach Age (TIME)", QString::number(static_cast<double>(ee.time), 'f', 3) + " s");
             addFloat(props, "Max Distance (DIST)", ee.dist);
             addFloat(props, "Min Distance (DMIN)", ee.dmin);
 
-            // Facing mode with human-readable name
-            const char* faceName = (ee.facing >= 0 && ee.facing <= 5) ? facingNames[ee.facing] : "Unknown";
-            addReadonly(props, "Facing (FACING)", QString("%1 (%2)").arg(faceName).arg(ee.facing));
+            // FACING: only the sign matters to the client.
+            addReadonly(props, "Facing (FACING)", QString("%1 (%2)")
+                .arg(ee.facing >= 0 ? "Use the PSB's facing flags" : "Keep the instance's facing").arg(ee.facing));
 
             // Boolean flags — show with descriptions
-            addReadonly(props, "Rotate (ROT)", ee.rot ? "Yes — particles rotate with emitter" : "No");
-            addReadonly(props, "Trail (TRAIL)", ee.trail ? "Yes — connected trail geometry" : "No");
-            addReadonly(props, "Distance Sort (DS)", ee.ds ? "Yes — back-to-front sort" : "No");
-            addReadonly(props, "Scale by Emitter (SE)", ee.se ? "Yes — inherit emitter scale" : "No");
-            addReadonly(props, "Motion Transform (MT)", ee.mt ? "Yes — local-space movement" : "No");
-            addReadonly(props, "Loop (LOOP)", ee.loop ? "Yes — emitter loops" : "No");
-            addReadonly(props, "Priority (PRIO)", QString::number(ee.prio));
+            addReadonly(props, "Rotate (ROT)", ee.rot > 0 ? "Yes — TRANSFORM rotation applied" : "No — position only");
+            addReadonly(props, "Trail (TRAIL)", ee.trail > 0 ? "Yes — particles detach into world space at TIME" : "No");
+            addReadonly(props, "DS", ee.ds > 0 ? "Set (no reader in the client)" : "No");
+            addReadonly(props, "SE", ee.se > 0 ? "Set — the client does not create this emitter" : "No");
+            addReadonly(props, "Terrain Snap (MT)", ee.mt > 0 ? "Yes — snapped to terrain, rotation flattened" : "No");
+            addReadonly(props, "Loop (LOOP)", ee.loop > 0 ? "Yes — restarts when its timeline ends" : "No");
+            addReadonly(props, "Mirror (RSX)", ee.rsx > 0 ? "Yes — half the particles mirrored in X" : "No");
+            {
+                QString prio = QString::number(ee.prio);
+                for (const auto& e : ee.prio_list)
+                    if (e.has_zone) prio += QString(", zone %1: %2").arg(e.zone).arg(e.value);
+                addReadonly(props, "Priority (PRIO)", prio);
+            }
+            if (!ee.loaded)
+                addReadonly(props, "Loaded", "No — the line does not start with \"EMITTERNAME: \"");
 
             // PSB particle data for this emitter
             if (i < static_cast<size_t>(glWidget_->emitterCount())) {

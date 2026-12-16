@@ -34,16 +34,17 @@ struct EmitterInstance {
     float prevTransform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // previous frame for motion delta
     std::vector<Particle> particles;
     float emitAccum = 0.0f;
-    float startDelay = 0.0f;   // TIME from effect file
+    bool disabled = false;      // the client would not create this emitter
+    float time = 0.0f;          // TIME: with TRAIL, age at which particles detach
 
     // Effect file flags
-    int facing = 0;             // FACING: 0=camera, 1=worldX, 2=worldY, 3=worldZ, 4=emitter, 5=radial
-    int trail = 0;              // TRAIL: draw connected geometry between positions
+    int facing = 0;             // FACING: >= 0 uses the .psb's facing flags; < 0 leaves them
+    int trail = 0;              // TRAIL: particles detach into world space at TIME
     int loop = 0;               // LOOP: override loop behavior
-    int rot = 0;                // ROT: particles rotate with emitter
-    int ds = 0;                 // DS: distance sort (back-to-front)
-    int se = 0;                 // SE: scale by emitter
-    int mt = 0;                 // MT: motion transform (local space)
+    int rot = 1;                // ROT: apply the TRANSFORM rotation
+    int ds = 0;                 // DS: stored by the client, no reader found
+    int se = 0;                 // SE: the client does not create the emitter
+    int mt = 0;                 // MT: snap to terrain, flatten rotation
     float dist = 0.0f;          // DIST: max render distance
     float dmin = 0.0f;          // DMIN: min render distance
 

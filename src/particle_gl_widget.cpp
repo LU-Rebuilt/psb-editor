@@ -70,7 +70,11 @@ void ParticleGLWidget::loadEffect(const lu::assets::EffectFile& effect,
         std::memcpy(em.transform, ee.transform, sizeof(ee.transform));
         std::memcpy(em.baseTransform, ee.transform, sizeof(ee.transform));
         std::memcpy(em.prevTransform, ee.transform, sizeof(ee.transform));
-        em.startDelay = ee.time;
+        em.time = ee.time;
+        // The client loads a .psb only for a line starting "EMITTERNAME: ", and
+        // does not create an emitter whose SE is set (lu-assets effect README).
+        // Kept here (so the tree's indices line up) but never emits.
+        em.disabled = !ee.loaded || ee.se > 0;
         em.facing = ee.facing;
         em.trail = ee.trail;
         em.loop = ee.loop;
@@ -209,10 +213,7 @@ void ParticleGLWidget::tick() {
             em.transform[8] = fwd_x;  em.transform[9] = 0; em.transform[10] = fwd_z;
         }
 
-        float delay = em.startDelay;
-        if (totalTime_ < delay) continue;
-
-        float adjustedTime = totalTime_ - delay;
+        float adjustedTime = totalTime_;
 
         // Emission rate with accumulator — matching FUN_010d2f90
         // Client: numToSpawn = emit_rate * adjustedDt, with fractional accumulator
@@ -234,7 +235,7 @@ void ParticleGLWidget::tick() {
             emitting = (adjustedTime < avgLife);
         }
 
-        if (rate > 0 && emitting) {
+        if (rate > 0 && emitting && !em.disabled) {
             float toSpawn = rate * dt;
             int intPart = static_cast<int>(toSpawn);
             em.emitAccum += (toSpawn - static_cast<float>(intPart));
@@ -254,14 +255,15 @@ void ParticleGLWidget::tick() {
 
         psb_tick_particles(em.particles, psb, dt);
 
-        // MT: motion transform — particles follow emitter movement
-        // Client: FUN_01093fc0 checks flags & 0x20000, adds (currentPos - prevPos) to particles
-        if (em.mt != 0 || em.rot != 0) {
+        // Particles follow the emitter, except that with TRAIL a particle detaches
+        // into world space once its age reaches TIME (client sub_01098560).
+        {
             float dx = em.transform[12] - em.prevTransform[12];
             float dy = em.transform[13] - em.prevTransform[13];
             float dz = em.transform[14] - em.prevTransform[14];
             if (dx != 0 || dy != 0 || dz != 0) {
                 for (auto& p : em.particles) {
+                    if (em.trail != 0 && p.age >= em.time) continue;
                     p.x += dx;
                     p.y += dy;
                     p.z += dz;
@@ -371,15 +373,7 @@ void ParticleGLWidget::paintGL() {
             if (em.dmin > 0.0f && distSq < em.dmin * em.dmin) continue;
         }
 
-        // SE: compute emitter scale factor from transform matrix
-        float emitterScale = 1.0f;
-        if (em.se != 0) {
-            // Extract scale from first column of transform matrix
-            float sx = std::sqrt(em.transform[0]*em.transform[0] +
-                                 em.transform[1]*em.transform[1] +
-                                 em.transform[2]*em.transform[2]);
-            emitterScale = sx;
-        }
+        const float emitterScale = 1.0f;
 
         // Blend mode: LU maps *EBLENDMODE to a render batch (sub_01092380) and each batch
         // has its own NiAlphaProperty (ParticleSubmitBuffer, sub_010c7a80). Depth test is on
@@ -520,43 +514,10 @@ void ParticleGLWidget::paintGL() {
                 glPushMatrix();
                 glTranslatef(p.x, p.y, p.z);
 
-                // Facing mode (from effect FACING property)
-                switch (em.facing) {
-                    case 0:
-                        glRotatef(orbitYaw_, 0, 1, 0);
-                        glRotatef(orbitPitch_, 1, 0, 0);
-                        break;
-                    case 1: glRotatef(90.0f, 0, 1, 0); break;
-                    case 2: glRotatef(90.0f, 1, 0, 0); break;
-                    case 3: break;
-                    case 4: {
-                        float ex = em.transform[8], ey = em.transform[9], ez = em.transform[10];
-                        float yaw = std::atan2(ex, ez) / DEG_TO_RAD;
-                        float pitch = std::asin(std::clamp(-ey, -1.0f, 1.0f)) / DEG_TO_RAD;
-                        glRotatef(yaw, 0, 1, 0);
-                        glRotatef(pitch, 1, 0, 0);
-                        break;
-                    }
-                    case 5: {
-                        float ox = em.transform[12], oy = em.transform[13], oz = em.transform[14];
-                        float rdx = p.x - ox, rdy = p.y - oy, rdz = p.z - oz;
-                        float len = std::sqrt(rdx*rdx + rdy*rdy + rdz*rdz);
-                        if (len > 0.001f) {
-                            float yaw = std::atan2(rdx, rdz) / DEG_TO_RAD;
-                            float pitch = std::asin(std::clamp(-rdy / len, -1.0f, 1.0f)) / DEG_TO_RAD;
-                            glRotatef(yaw, 0, 1, 0);
-                            glRotatef(pitch, 1, 0, 0);
-                        } else {
-                            glRotatef(orbitYaw_, 0, 1, 0);
-                            glRotatef(orbitPitch_, 1, 0, 0);
-                        }
-                        break;
-                    }
-                    default:
-                        glRotatef(orbitYaw_, 0, 1, 0);
-                        glRotatef(orbitPitch_, 1, 0, 0);
-                        break;
-                }
+                // The effect's FACING only chooses whether the .psb's own facing
+                // flags apply (>= 0) or not; it is not a mode. Camera-facing here.
+                glRotatef(orbitYaw_, 0, 1, 0);
+                glRotatef(orbitPitch_, 1, 0, 0);
                 glRotatef(p.rotation / DEG_TO_RAD, 0, 0, 1);
 
                 glBegin(GL_QUADS);
