@@ -46,6 +46,7 @@ private:
     void addColor(QTreeWidgetItem* parent, const QString& name, lu::assets::PsbColor& c);
     void addFloat(QTreeWidgetItem* parent, const QString& name, float& ref, const QString& unit = {});
     void addUint(QTreeWidgetItem* parent, const QString& name, uint32_t& ref);
+    void addInt(QTreeWidgetItem* parent, const QString& name, int32_t& ref);
     void addHex(QTreeWidgetItem* parent, const QString& name, uint32_t& ref);
     void addReadonly(QTreeWidgetItem* parent, const QString& name, const QString& v);
     bool saveToFile(const QString& path);
@@ -61,6 +62,7 @@ private:
 
     lu::assets::PsbFile psb_;
     std::vector<uint8_t> originalData_;
+    bool layoutDirty_ = false;       // keys added/removed: offsets need psb_relayout on save
     lu::assets::EffectFile effect_;
     QString effectDir_;
     bool isEffect_ = false;          // true when loaded from .txt
@@ -70,7 +72,7 @@ private:
 
 public:
     struct FieldBinding {
-        enum Type { Float, Uint, Hex, ColorR, ColorG, ColorB, ColorA };
+        enum Type { Float, Uint, Int, Hex, ColorR, ColorG, ColorB, ColorA };
         Type type;
         void* ptr;
         QString unit;
@@ -108,21 +110,21 @@ public:
     EditTexturesCommand(MainWindow* window,
                          std::vector<std::string> oldTextures,
                          std::vector<lu::assets::PsbFile::UVRect> oldUVs,
-                         uint32_t oldNumTex,
+                         int32_t oldNumTex,
                          std::vector<std::string> newTextures,
                          std::vector<lu::assets::PsbFile::UVRect> newUVs,
-                         uint32_t newNumTex);
+                         int32_t newNumTex);
     void undo() override;
     void redo() override;
 
 private:
     void apply(const std::vector<std::string>& tex,
                const std::vector<lu::assets::PsbFile::UVRect>& uvs,
-               uint32_t num);
+               int32_t num);
     MainWindow* window_;
     std::vector<std::string> oldTex_, newTex_;
     std::vector<lu::assets::PsbFile::UVRect> oldUVs_, newUVs_;
-    uint32_t oldNum_, newNum_;
+    int32_t oldNum_, newNum_;
 };
 
 } // namespace psb_editor

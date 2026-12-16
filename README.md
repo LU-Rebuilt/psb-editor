@@ -31,7 +31,7 @@ Supports both single PSB emitter files and multi-emitter effect .txt files.
 **Rendering:**
 - Particle mode rendering: billboard (modes 0-4), velocity-aligned streak (modes 2, 5)
 - 6 facing modes from effect file: camera billboard, world X/Y/Z, emitter-relative, radial
-- Texture blending: additive, screen, multiply, subtract, alpha (from *EBLENDMODE)
+- Blending as LU draws it: *EBLENDMODE picks one of five render batches (sub_01092380 / sub_010c7a80): 1 = ONE/ONE, 6 = SRCALPHA/ONE, 4 = alpha blend with alpha test and depth write, others = alpha blend
 - Textured billboarded quads with DDS texture loading (DXT1/3/5 software decode)
 - Sprite atlas UV rect support for texture page sub-regions
 - Trail rendering with camera-facing ribbon strips and alpha fade
@@ -48,6 +48,9 @@ Supports both single PSB emitter files and multi-emitter effect .txt files.
 - Property tree with all PSB fields using official ForkParticle names from MediaFX RE
 - Decoded particle mode display (Billboard, Velocity Streak, 3D Model, etc.)
 - Flag annotations (skip drag, spin direction overrides)
+- Point forces (position, strength, radius, repel/attract/turbulence), child emitters (reference assets), custom data chunks and the path curve
+- Animation track: fps, flags (which fields are interpolated), and every key's frame and emitter values, all editable; add/remove keys
+- Saving an unedited file reproduces it byte for byte; adding or removing textures or keys lays the file out again in MediaFX's order
 - Color swatches with color picker (double-click)
 - Undo/redo for all edits
 - Emitter motion preview (orbit + bob) to test ROT/MT/Trail flags

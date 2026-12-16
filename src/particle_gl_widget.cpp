@@ -381,18 +381,28 @@ void ParticleGLWidget::paintGL() {
             emitterScale = sx;
         }
 
-        // Blend mode from FUN_01092380
+        // Blend mode: LU maps *EBLENDMODE to a render batch (sub_01092380) and each batch
+        // has its own NiAlphaProperty (ParticleSubmitBuffer, sub_010c7a80). Depth test is on
+        // and depth write off in every batch except the alpha-tested one.
         glEnable(GL_BLEND);
-        switch (psb.blend_mode) {
-            case 1: glBlendFunc(GL_SRC_ALPHA, GL_ONE); break;
-            case 2: glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR); break;
-            case 3: glBlendFunc(GL_DST_COLOR, GL_ZERO); break;
-            case 4: glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_COLOR); break;
-            case 5: glBlendFunc(GL_SRC_ALPHA, GL_ONE); break;
-            case 6: glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
-            default: glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        }
+        glDisable(GL_ALPHA_TEST);
         glDepthMask(GL_FALSE);
+        switch (psb.blend_mode) {
+            case 1:  // batch 1: ONE / ONE
+                glBlendFunc(GL_ONE, GL_ONE);
+                break;
+            case 6:  // batch 2: SRCALPHA / ONE
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                break;
+            case 4:  // batch 3: alpha blend, alpha test > 127, depth write on
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glEnable(GL_ALPHA_TEST);
+                glAlphaFunc(GL_GREATER, 127.0f / 255.0f);
+                glDepthMask(GL_TRUE);
+                break;
+            default:  // 0, 3, 5 (batch 0) and 2 (batch 4): SRCALPHA / INVSRCALPHA
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        }
 
         if (em.hasTexture) {
             glEnable(GL_TEXTURE_2D);
@@ -594,6 +604,7 @@ void ParticleGLWidget::paintGL() {
         }
 
         glDepthMask(GL_TRUE);
+        glDisable(GL_ALPHA_TEST);
     }
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }

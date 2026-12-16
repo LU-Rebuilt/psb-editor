@@ -25,17 +25,34 @@
 
 namespace psb_editor {
 
-static const char* blendModeName(uint32_t mode) {
+// *EBLENDMODE. Names 0-4 are MediaFX's (its combo box, FUN_004636d0); 5 and 6 are not in
+// MediaFX's list. The second part is what LU renders: the value picks one of five render
+// batches (sub_01092380), each with its own alpha property (sub_010c7a80).
+static const char* blendModeName(int32_t mode) {
     switch (mode) {
-        case 0: return "None";
-        case 1: return "Additive";
-        case 2: return "Screen";
-        case 3: return "Multiply";
-        case 4: return "Subtract";
-        case 5: return "Additive (variant)";
-        case 6: return "Alpha Blend";
-        default: return "Unknown";
+        case 0: return "Normal: alpha blend";
+        case 1: return "Emissive: additive ONE/ONE";
+        case 2: return "Subtractive: LU draws alpha blend";
+        case 3: return "Monochromatic Light Map: LU draws alpha blend";
+        case 4: return "Color Light Map: alpha blend, alpha test, z-write";
+        case 5: return "Mode 5: LU draws alpha blend";
+        case 6: return "Mode 6: additive SRCALPHA/ONE";
+        default: return "Unknown: LU draws alpha blend";
     }
+}
+
+// Animation track flag bits (frkPAnmProcess 0x007cef70): which fields are interpolated.
+static QString trackFlagNames(uint32_t f) {
+    static const std::pair<uint32_t, const char*> bits[] = {
+        {0x1, "loop"}, {0x100, "cone radius"}, {0x200, "gravity"}, {0x400, "shape"},
+        {0x800, "emission rate"}, {0x1000, "life"}, {0x2000, "spin"}, {0x4000, "drag"},
+        {0x8000, "max particles"}, {0x10000, "rotation"}, {0x20000, "scale"}, {0x40000, "tint"},
+    };
+    QStringList out;
+    for (const auto& [bit, name] : bits)
+        if (f & bit) out << name;
+    if ((f & 0xffff00) == 0) out << "stepped (no interpolation)";
+    return out.join(", ");
 }
 
 MainWindow::MainWindow(QWidget* parent)
@@ -285,12 +302,14 @@ bool MainWindow::openFile(const QString& path) {
     glWidget_->loadEmitter(psb_);
     buildTree();
 
+    layoutDirty_ = false;
     QString texInfo = psb_.textures.empty() ? "no textures" :
         QString::fromStdString(psb_.textures[0]);
     statusLabel_->setText(
-        QString("Particle %1 | %2 tex | %3 bytes | %4")
-            .arg(psb_.particle_id).arg(psb_.num_assets)
-            .arg(psb_.file_total_size).arg(texInfo));
+        QString("%1 tex | %2 keys | %3 bytes | %4")
+            .arg(psb_.num_assets)
+            .arg(psb_.anim_track.empty() ? 0 : psb_.anim_track[0].keys.size())
+            .arg(originalData_.size()).arg(texInfo));
 
     return true;
 }
@@ -347,9 +366,20 @@ bool MainWindow::saveToFile(const QString& path) {
         return true;
     }
 
-    // Write PSB
-    auto data = lu::assets::psb_write(psb_,
-        std::span<const uint8_t>(originalData_.data(), originalData_.size()));
+    // Write PSB. An unedited file comes out byte for byte; edits that add or remove
+    // records lay the file out again in MediaFX's order.
+    std::vector<uint8_t> data;
+    try {
+        if (lu::assets::psb_apply_texture_views(psb_)) layoutDirty_ = true;
+        if (layoutDirty_) {
+            lu::assets::psb_relayout(psb_);
+            layoutDirty_ = false;
+        }
+        data = lu::assets::psb_write(psb_);
+    } catch (const std::exception& e) {
+        QMessageBox::warning(this, "Error", QString("Could not build PSB:\n%1").arg(e.what()));
+        return false;
+    }
     QFile out(path);
     if (!out.open(QIODevice::WriteOnly)) {
         QMessageBox::warning(this, "Error", QString("Could not write:\n%1").arg(path));
@@ -432,60 +462,39 @@ void MainWindow::onEditTextures() {
 void MainWindow::onAddKeyframe() {
     if (!loaded_) return;
 
-    // Snapshot current state for undo
-    auto oldKfs = psb_.anim_timeline.keyframes;
-    auto oldOffsets = psb_.anim_timeline.frame_offsets;
-    auto oldCount = psb_.anim_timeline.frame_count;
-
-    // Create a new keyframe from current emitter state
-    lu::assets::PsbFile::AnimKeyframe kf;
-    kf.initial_color = psb_.initial_color;
-    kf.trans_color_1 = psb_.trans_color_1;
-    kf.trans_color_2 = psb_.trans_color_2;
-    kf.final_color = psb_.final_color;
-    kf.color_ratio_1 = psb_.color_ratio_1;
-    kf.color_ratio_2 = psb_.color_ratio_2;
-    kf.life_min = psb_.life_min;
-    kf.life_var = psb_.life_var;
-    kf.vel_min = psb_.vel_min;
-    kf.vel_var = psb_.vel_var;
-    kf.flags = psb_.flags;
-    kf.initial_scale = psb_.initial_scale;
-    kf.trans_scale = psb_.trans_scale;
-    kf.final_scale = psb_.final_scale;
-    kf.scale_ratio = psb_.scale_ratio;
-    kf.rot_min = psb_.rot_min;
-    kf.rot_var = psb_.rot_var;
-    kf.drag = psb_.drag;
-    kf.scale_x = psb_.scale[0];
-    kf.scale_y = psb_.scale[1];
-    kf.scale_z = psb_.scale[2];
-    kf.scale_w = psb_.scale[3];
-    kf.rotation_x = psb_.rotation[0];
-    kf.tint = psb_.tint;
-
-    psb_.anim_timeline.keyframes.push_back(std::move(kf));
-    psb_.anim_timeline.frame_offsets.push_back(0); // placeholder offset
-    psb_.anim_timeline.frame_count = static_cast<uint32_t>(psb_.anim_timeline.keyframes.size());
+    // A key is a frame number plus a whole emitter info: snapshot the current emitter.
+    if (psb_.anim_track.empty()) {
+        lu::assets::PsbAnimTrack tr;
+        tr.flags = 0;  // stepped; set bits under Animation Track to interpolate fields
+        psb_.anim_track.push_back(std::move(tr));
+    }
+    auto& tr = psb_.anim_track[0];
+    lu::assets::PsbAnimKey key;
+    key.info = static_cast<const lu::assets::PsbEmitterInfo&>(psb_);
+    key.info.anim_track.clear();    // keys do not nest further
+    key.info.custom_data.clear();   // LU's keys carry no custom data
+    key.frame = tr.keys.empty() ? 0 : tr.keys.back().frame + static_cast<uint32_t>(tr.fps > 0 ? tr.fps : 60);
+    tr.keys.push_back(std::move(key));
+    layoutDirty_ = true;
 
     glWidget_->loadEmitter(psb_);
     buildTree();
     statusBar()->showMessage(
-        QString("Added keyframe %1").arg(psb_.anim_timeline.frame_count - 1), 5000);
+        QString("Added key %1 at frame %2").arg(tr.keys.size() - 1).arg(tr.keys.back().frame), 5000);
 }
 
 void MainWindow::onRemoveKeyframe() {
-    if (!loaded_ || psb_.anim_timeline.keyframes.empty()) return;
+    if (!loaded_ || psb_.anim_track.empty()) return;
 
-    psb_.anim_timeline.keyframes.pop_back();
-    if (!psb_.anim_timeline.frame_offsets.empty())
-        psb_.anim_timeline.frame_offsets.pop_back();
-    psb_.anim_timeline.frame_count = static_cast<uint32_t>(psb_.anim_timeline.keyframes.size());
+    auto& keys = psb_.anim_track[0].keys;
+    if (!keys.empty()) keys.pop_back();
+    size_t left = keys.size();
+    if (left == 0) psb_.anim_track.clear();
+    layoutDirty_ = true;
 
     glWidget_->loadEmitter(psb_);
     buildTree();
-    statusBar()->showMessage(
-        QString("Removed keyframe. %1 remaining").arg(psb_.anim_timeline.frame_count), 5000);
+    statusBar()->showMessage(QString("Removed key. %1 remaining").arg(left), 5000);
 }
 
 void MainWindow::onAddEmitter() {
@@ -570,6 +579,9 @@ void MainWindow::onTreeItemChanged(QTreeWidgetItem* item, int column) {
         case FieldBinding::Uint:
             newVal = static_cast<float>(text.toUInt(&ok));
             break;
+        case FieldBinding::Int:
+            newVal = static_cast<float>(text.toInt(&ok));
+            break;
         case FieldBinding::Hex:
             if (text.startsWith("0x", Qt::CaseInsensitive)) text = text.mid(2);
             newVal = static_cast<float>(text.toUInt(&ok, 16));
@@ -581,6 +593,8 @@ void MainWindow::onTreeItemChanged(QTreeWidgetItem* item, int column) {
     float oldVal;
     if (binding.type == FieldBinding::Uint || binding.type == FieldBinding::Hex)
         oldVal = static_cast<float>(*static_cast<uint32_t*>(binding.ptr));
+    else if (binding.type == FieldBinding::Int)
+        oldVal = static_cast<float>(*static_cast<int32_t*>(binding.ptr));
     else
         oldVal = *static_cast<float*>(binding.ptr);
 
@@ -610,6 +624,9 @@ void MainWindow::refreshTreeItem(QTreeWidgetItem* item) {
         case FieldBinding::Uint:
             item->setText(1, QString::number(*static_cast<uint32_t*>(binding.ptr)));
             break;
+        case FieldBinding::Int:
+            item->setText(1, QString::number(*static_cast<int32_t*>(binding.ptr)));
+            break;
         case FieldBinding::Hex:
             item->setText(1, QString("0x%1").arg(*static_cast<uint32_t*>(binding.ptr), 8, 16, QChar('0')));
             break;
@@ -632,6 +649,8 @@ void EditFieldCommand::undo() {
     if (binding_.type == MainWindow::FieldBinding::Uint ||
         binding_.type == MainWindow::FieldBinding::Hex)
         *static_cast<uint32_t*>(binding_.ptr) = static_cast<uint32_t>(oldVal_);
+    else if (binding_.type == MainWindow::FieldBinding::Int)
+        *static_cast<int32_t*>(binding_.ptr) = static_cast<int32_t>(oldVal_);
     else
         *static_cast<float*>(binding_.ptr) = oldVal_;
     window_->refreshTreeItem(item_);
@@ -642,6 +661,8 @@ void EditFieldCommand::redo() {
     if (binding_.type == MainWindow::FieldBinding::Uint ||
         binding_.type == MainWindow::FieldBinding::Hex)
         *static_cast<uint32_t*>(binding_.ptr) = static_cast<uint32_t>(newVal_);
+    else if (binding_.type == MainWindow::FieldBinding::Int)
+        *static_cast<int32_t*>(binding_.ptr) = static_cast<int32_t>(newVal_);
     else
         *static_cast<float*>(binding_.ptr) = newVal_;
     window_->refreshTreeItem(item_);
@@ -674,6 +695,14 @@ void MainWindow::addUint(QTreeWidgetItem* parent, const QString& name, uint32_t&
     item->setText(0, name);
     item->setText(1, QString::number(ref));
     bindings_[item] = {FieldBinding::Uint, &ref, {}};
+}
+
+void MainWindow::addInt(QTreeWidgetItem* parent, const QString& name, int32_t& ref) {
+    auto* item = new QTreeWidgetItem(parent);
+    item->setFlags(item->flags() | Qt::ItemIsEditable);
+    item->setText(0, name);
+    item->setText(1, QString::number(ref));
+    bindings_[item] = {FieldBinding::Int, &ref, {}};
 }
 
 void MainWindow::addHex(QTreeWidgetItem* parent, const QString& name, uint32_t& ref) {
@@ -844,14 +873,11 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
     auto* hdr = makeSection("Header");
     hdr->setText(0, "Header");
     hdr->setExpanded(true);
-    addReadonly(hdr, "Particle ID", QString::number(p.particle_id));
-    addReadonly(hdr, "Header Size", QString::number(p.header_size));
-    addReadonly(hdr, "Data Size", QString::number(p.data_size));
-    addReadonly(hdr, "Section Offset", QString::number(p.section_offset));
-    addReadonly(hdr, "File Size", QString::number(p.file_total_size));
-    addReadonly(hdr, "Params Size", QString::number(p.emitter_params_size));
-    if (!p.emitter_name.empty())
-        addReadonly(hdr, "Emitter Name", QString::fromStdString(p.emitter_name));
+    addReadonly(hdr, "Format Version", QString::number(p.section_offset));
+    addReadonly(hdr, "Info Size", QString::number(p.data_size));
+    addReadonly(hdr, "MediaFX Emitter Serial", QString::number(p.particle_id));
+    if (!p.group_name_string().empty())
+        addReadonly(hdr, "Group Name", QString::fromStdString(p.group_name_string()));
     addHex(hdr, "Flags (*PFLAGS)", p.flags);
     // Decode and show particle rendering mode from flags
     {
@@ -926,17 +952,16 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
     addUint(emitter, "Volume Type (*EVOLUME)", p.volume_type);
     addFloat(emitter, "Sim Life (*ESIMLIFE)", p.sim_life, "s");
     addFloat(emitter, "Emitter Life (*ELIFE)", p.emitter_life, "s");
-    addFloat(emitter, "Burst Count (*NBURST)", p.num_burst);
+    addInt(emitter, "Burst Count (*NBURST)", p.num_burst);
 
     // Rendering
     auto* render = makeSection("Rendering");
     addReadonly(render, "Blend Mode",
         QString("%1 (%2)").arg(blendModeName(p.blend_mode)).arg(p.blend_mode));
-    addUint(render, "Blend Mode ID (*EBLENDMODE)", p.blend_mode);
+    addInt(render, "Blend Mode ID (*EBLENDMODE)", p.blend_mode);
     addFloat(render, "Time Delta Mult (*TDELTAMULT)", p.time_delta_mult, "x");
     addFloat(render, "Anim Speed (*ANMSPEED)", p.anim_speed);
-    addUint(render, "Point Forces (*NUMPOINTFORCES)", p.num_point_forces);
-    addUint(render, "Emission Assets", p.num_emission_assets);
+    addReadonly(render, "Emission Assets (*NUMEMISSIONASSETS)", QString::number(p.num_emission_assets));
 
     // Bounds
     auto* bounds = makeSection("Bounds (AABB)");
@@ -952,6 +977,47 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
     addFloat(path, "Path Distance Min", p.path_dist_min);
     addFloat(path, "Path Distance Var", p.path_dist_var);
     addFloat(path, "Path Speed", p.path_speed);
+    if (p.path_curve) {
+        addReadonly(path, "Path Curve", QString("%1 points, length %2 (flags %3)")
+            .arg(p.path_curve->points.size())
+            .arg(static_cast<double>(p.path_curve->length), 0, 'f', 3)
+            .arg(p.path_flags));
+    }
+
+    // Point forces (sub_01093fc0): strength 0 disables a force
+    auto* forces = makeSection(QString("Point Forces (%1)").arg(p.forces.size()));
+    for (size_t i = 0; i < p.forces.size(); ++i) {
+        auto& f = p.forces[i];
+        auto* fi = new QTreeWidgetItem(forces);
+        fi->setText(0, QString("Force %1").arg(i));
+        int t = static_cast<int>(f.type);
+        fi->setText(1, t == 0 ? "repel" : t == 1 ? "attract" : t == 2 ? "turbulence" : "unknown");
+        addFloat(fi, "Position X", f.position[0]);
+        addFloat(fi, "Position Y", f.position[1]);
+        addFloat(fi, "Position Z", f.position[2]);
+        addFloat(fi, "Strength", f.strength);
+        addFloat(fi, "Radius", f.radius);
+        addFloat(fi, "Type (0 repel, 1 attract, 2 turbulence)", f.type);
+    }
+
+    // Child emitters (reference assets), spawned from particles by name
+    if (!p.ref_assets.empty()) {
+        auto* refs = makeSection(QString("Child Emitters (%1)").arg(p.ref_assets.size()));
+        for (size_t i = 0; i < p.ref_assets.size(); ++i)
+            addReadonly(refs, QString("Ref %1").arg(i), QString::fromStdString(p.ref_assets[i].key_string()));
+    }
+
+    // Custom data chunks (Particle Studio plugins; LU does not read them)
+    if (!p.custom_data.empty()) {
+        auto* cd = makeSection(QString("Custom Data (%1 chunks)").arg(p.custom_data.size()));
+        for (size_t i = 0; i < p.custom_data.size(); ++i) {
+            const auto& c = p.custom_data[i];
+            QString v = QString("type %1, version %2, %3 bytes").arg(c.type).arg(c.version).arg(c.data.size());
+            if (auto d = c.as_custom_data())
+                v += QString(", plugin instance %1").arg(d->instance_id);
+            addReadonly(cd, QString("Chunk %1").arg(i), v);
+        }
+    }
 
     // Emitter Offset
     auto* offset = makeSection("Emitter Offset (*OFFSET)");
@@ -978,59 +1044,48 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
         }
     }
 
-    // Animation timeline (if present)
-    if (p.anim_timeline.frame_count > 0) {
-        const auto& at = p.anim_timeline;
-        auto* anim = makeSection(QString("Animation Timeline (%1 keyframes)").arg(at.frame_count));
-        if (!at.name.empty())
-            addReadonly(anim, "Name", QString::fromStdString(at.name));
-        addReadonly(anim, "Framerate", QString::number(
-            static_cast<double>(at.framerate), 'f', 1));
-        addReadonly(anim, "Entry Size", QString::number(at.entry_size));
+    // Animation track (if present): each key is a frame number plus a whole emitter info
+    if (!p.anim_track.empty()) {
+        auto& tr = p.anim_track[0];
+        auto* anim = makeSection(QString("Animation Track (%1 keys)").arg(tr.keys.size()));
+        if (!tr.name_string().empty())
+            addReadonly(anim, "Name", QString::fromStdString(tr.name_string()));
+        addFloat(anim, "Frames per Second", tr.fps);
+        addHex(anim, "Track Flags", tr.flags);
+        addReadonly(anim, "Interpolates", trackFlagNames(tr.flags));
 
-        for (size_t i = 0; i < at.keyframes.size(); ++i) {
-            const auto& kf = at.keyframes[i];
+        for (size_t i = 0; i < tr.keys.size(); ++i) {
+            auto& key = tr.keys[i];
+            auto& kf = key.info;
             auto* kfItem = new QTreeWidgetItem(anim);
-            kfItem->setText(0, QString("Keyframe %1").arg(i));
-            if (i < at.frame_offsets.size())
-                kfItem->setText(1, QString("offset %1").arg(at.frame_offsets[i]));
-
-            // Show color values
-            auto addKfColor = [&](const QString& name, const lu::assets::PsbColor& c) {
-                addReadonly(kfItem, name,
-                    QString("(%1, %2, %3, %4)")
-                        .arg(static_cast<double>(c.r), 0, 'f', 3)
-                        .arg(static_cast<double>(c.g), 0, 'f', 3)
-                        .arg(static_cast<double>(c.b), 0, 'f', 3)
-                        .arg(static_cast<double>(c.a), 0, 'f', 3));
-            };
-            addKfColor("Initial Color", kf.initial_color);
-            addKfColor("Trans Color 1", kf.trans_color_1);
-            addKfColor("Trans Color 2", kf.trans_color_2);
-            addKfColor("Final Color", kf.final_color);
-            addKfColor("Tint", kf.tint);
-
-            // Show key parameter diffs from main block
-            auto addKfDiff = [&](const QString& name, float kfVal, float mainVal) {
-                if (std::abs(kfVal - mainVal) > 0.0001f) {
-                    addReadonly(kfItem, name,
-                        QString("%1 (main: %2)")
-                            .arg(static_cast<double>(kfVal), 0, 'f', 4)
-                            .arg(static_cast<double>(mainVal), 0, 'f', 4));
-                }
-            };
-            addKfDiff("Life Min", kf.life_min, p.life_min);
-            addKfDiff("Life Var", kf.life_var, p.life_var);
-            addKfDiff("Vel Min", kf.vel_min, p.vel_min);
-            addKfDiff("Initial Scale", kf.initial_scale, p.initial_scale);
-            addKfDiff("Trans Scale", kf.trans_scale, p.trans_scale);
-            addKfDiff("Final Scale", kf.final_scale, p.final_scale);
-            addKfDiff("Rot Min", kf.rot_min, p.rot_min);
-            addKfDiff("Rot Var", kf.rot_var, p.rot_var);
-            addKfDiff("Drag", kf.drag, p.drag);
+            kfItem->setText(0, QString("Key %1").arg(i));
+            kfItem->setText(1, QString("frame %1").arg(key.frame));
+            addUint(kfItem, "Frame", key.frame);
+            addColor(kfItem, "Initial Color", kf.initial_color);
+            addColor(kfItem, "Trans Color 1", kf.trans_color_1);
+            addColor(kfItem, "Trans Color 2", kf.trans_color_2);
+            addColor(kfItem, "Final Color", kf.final_color);
+            addColor(kfItem, "Tint", kf.tint);
+            addFloat(kfItem, "Life Min", kf.life_min, "s");
+            addFloat(kfItem, "Life Max", kf.life_var, "s");
+            addFloat(kfItem, "Velocity Min", kf.vel_min, "u/s");
+            addFloat(kfItem, "Velocity Max", kf.vel_var, "u/s");
+            addFloat(kfItem, "Initial Scale", kf.initial_scale);
+            addFloat(kfItem, "Trans Scale", kf.trans_scale);
+            addFloat(kfItem, "Final Scale", kf.final_scale);
+            addFloat(kfItem, "Rot Min", kf.rot_min, "deg");
+            addFloat(kfItem, "Rot Var", kf.rot_var, "deg/s");
+            addFloat(kfItem, "Drag", kf.drag);
+            addFloat(kfItem, "Emit Rate", kf.emit_rate, "/s");
+            addFloat(kfItem, "Gravity", kf.gravity, "u/s2");
+            addFloat(kfItem, "Cone Radius", kf.cone_radius, "deg");
+            addFloat(kfItem, "Max Particles", kf.max_particles);
+            if (!kf.assets.empty())
+                addReadonly(kfItem, "Textures", QString::number(kf.assets.size()));
+            if (!kf.forces.empty())
+                addReadonly(kfItem, "Point Forces", QString::number(kf.forces.size()));
         }
     }
-
 }
 
 // ── EditTexturesCommand ──────────────────────────────────────────────────────
@@ -1039,10 +1094,10 @@ EditTexturesCommand::EditTexturesCommand(
     MainWindow* window,
     std::vector<std::string> oldTextures,
     std::vector<lu::assets::PsbFile::UVRect> oldUVs,
-    uint32_t oldNumTex,
+    int32_t oldNumTex,
     std::vector<std::string> newTextures,
     std::vector<lu::assets::PsbFile::UVRect> newUVs,
-    uint32_t newNumTex)
+    int32_t newNumTex)
     : QUndoCommand("Edit Textures")
     , window_(window)
     , oldTex_(std::move(oldTextures)), newTex_(std::move(newTextures))
@@ -1061,7 +1116,7 @@ void EditTexturesCommand::redo() {
 void EditTexturesCommand::apply(
     const std::vector<std::string>& tex,
     const std::vector<lu::assets::PsbFile::UVRect>& uvs,
-    uint32_t num) {
+    int32_t num) {
     window_->psb_.textures = tex;
     window_->psb_.texture_uv_rects = uvs;
     window_->psb_.num_assets = num;
