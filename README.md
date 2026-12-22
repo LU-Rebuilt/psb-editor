@@ -28,7 +28,7 @@ All four can be edited and saved. An unedited file comes out byte for byte. Savi
 ### Features
 
 **Simulation:** lu-assets' `psb_simulator`, written from the 1.10.64 client's code. Its [README](https://github.com/LU-Rebuilt/lu-assets/blob/main/src/forkparticle/psb/README.md#simulation-details) has the details.
-- The client's fixed 1/60 s step, and its order of spawning, ageing and moving
+- The client's fixed step and its order of spawning, ageing and moving. LU runs a 1/120 s step for every 1/60 s that passes, so effects play at half the pace their files give
 - All 13 emission volumes, and particles that follow a path curve
 - Animation tracks, including what happens when one ends with or without LOOP
 - Drag, point forces and gravity; spin; size and color phases; flipbook textures
