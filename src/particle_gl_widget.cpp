@@ -8,8 +8,6 @@
 #include <algorithm>
 #include <cstring>
 
-using lu::assets::psb_spawn_particle;
-using lu::assets::psb_tick_particles;
 using lu::assets::psb_lerp_color;
 using lu::assets::psb_lerp_size;
 using lu::assets::psb_texture_index;
@@ -44,6 +42,7 @@ void ParticleGLWidget::loadEmitter(const lu::assets::PsbFile& psb) {
     emitters_.push_back(std::move(em));
     loaded_ = true;
     totalTime_ = 0.0f;
+    clock_ = {};
     makeCurrent();
     loadTextureForEmitter(emitters_[0]);
     doneCurrent();
@@ -58,6 +57,9 @@ void ParticleGLWidget::loadEffect(const lu::assets::EffectFile& effect,
     clearEmitters();
     for (const auto& ee : effect.emitters) {
         QString psbPath = effectDir + "/" + QString::fromStdString(ee.name) + ".psb";
+        // The client's files are lower case; the names in an effect often are not.
+        if (!QFileInfo::exists(psbPath))
+            psbPath = effectDir + "/" + QString::fromStdString(ee.name).toLower() + ".psb";
         QFile f(psbPath);
         if (!f.open(QIODevice::ReadOnly)) continue;
         QByteArray raw = f.readAll();
@@ -89,6 +91,7 @@ void ParticleGLWidget::loadEffect(const lu::assets::EffectFile& effect,
     if (emitters_.empty()) return;
     loaded_ = true;
     totalTime_ = 0.0f;
+    clock_ = {};
     makeCurrent();
     for (auto& em : emitters_) loadTextureForEmitter(em);
     doneCurrent();
@@ -127,6 +130,8 @@ void ParticleGLWidget::loadTextureForEmitter(EmitterInstance& em) {
     if (texName.endsWith(".tga", Qt::CaseInsensitive))
         candidates << texName.left(texName.size() - 4) + ".dds";
     candidates << "forkp/textures/dds/" + baseName + ".dds";
+    // The client's files are lower case; the names in a .psb often are not.
+    candidates << "forkp/textures/dds/" + baseName.toLower() + ".dds";
 
     QStringList tryPaths;
     for (const auto& cand : candidates) {
@@ -175,117 +180,52 @@ void ParticleGLWidget::loadTextureForEmitter(EmitterInstance& em) {
     }
 }
 
-// ── Simulation (matches client: FUN_010d2f90 + FUN_0109bb30) ────────────────
+// ── Simulation: lu-assets' PsbEmitter does it by the client's rules ─────────
 
 void ParticleGLWidget::tick() {
     if (!loaded_ || !playing_) return;
-    float rawDt = elapsed_.restart() / 1000.0f;
-    rawDt = std::min(rawDt, 0.05f);
+    const float seconds = elapsed_.restart() / 1000.0f * playbackSpeed_;
+    clock_.advance(seconds);
+    totalTime_ += seconds;
 
     for (auto& em : emitters_) {
-        const auto& psb = em.psb;
-        // Client: adjustedDt = dt * time_delta_mult (FUN_010d2f90)
-        float dt = rawDt * playbackSpeed_ * psb.time_delta_mult;
-        totalTime_ += dt / static_cast<float>(emitters_.size());
-
-        // Save previous transform for motion delta (FUN_010d2f90: emitter+0xB0 = emitter+0xA0)
         std::memcpy(em.prevTransform, em.transform, sizeof(em.transform));
+        std::memcpy(em.transform, em.baseTransform, sizeof(em.transform));
 
-        // Emitter motion preview: orbit around base position
+        // Emitter motion preview: as if attached to an object that orbits and bobs
         if (emitterMotion_) {
-            float orbitRadius = 3.0f;
-            float orbitSpeed = 1.5f;
-            float bobSpeed = 2.0f;
-            float bobHeight = 1.0f;
-            float angle = totalTime_ * orbitSpeed;
-
-            // Orbit XZ + vertical bob
-            em.transform[12] = em.baseTransform[12] + orbitRadius * std::cos(angle);
-            em.transform[13] = em.baseTransform[13] + bobHeight * std::sin(totalTime_ * bobSpeed);
-            em.transform[14] = em.baseTransform[14] + orbitRadius * std::sin(angle);
-
-            // Rotate the emitter to face direction of travel (for ROT flag)
-            float fwd_x = -std::sin(angle);
-            float fwd_z = std::cos(angle);
-            // Set rotation matrix columns (forward = Z, right = X, up = Y)
-            em.transform[0] = fwd_z;  em.transform[1] = 0; em.transform[2] = -fwd_x;
-            em.transform[4] = 0;      em.transform[5] = 1; em.transform[6] = 0;
-            em.transform[8] = fwd_x;  em.transform[9] = 0; em.transform[10] = fwd_z;
-        }
-
-        float adjustedTime = totalTime_;
-
-        // Emission rate with accumulator — matching FUN_010d2f90
-        // Client: numToSpawn = emit_rate * adjustedDt, with fractional accumulator
-        float rate = psb.emit_rate * emissionScale_;
-        int maxParts = static_cast<int>(psb.max_particles);
-        if (maxParts <= 0) maxParts = 10000;
-
-        // Determine if we should be emitting
-        float avgLife = psb.life_min + (psb.life_var - psb.life_min) * 0.5f;
-        if (avgLife <= 0) avgLife = 1.0f;
-
-        // LOOP flag from effect file overrides force-loop setting
-        bool shouldLoop = forceLoop_ || (em.loop != 0);
-
-        bool emitting;
-        if (shouldLoop) {
-            emitting = true;
-        } else {
-            emitting = (adjustedTime < avgLife);
-        }
-
-        if (rate > 0 && emitting && !em.disabled) {
-            float toSpawn = rate * dt;
-            int intPart = static_cast<int>(toSpawn);
-            em.emitAccum += (toSpawn - static_cast<float>(intPart));
-            if (em.emitAccum >= 1.0f) {
-                em.emitAccum -= 1.0f;
-                intPart++;
-            }
-            // Cap at max_particles — FUN_010d2f90
-            int currentCount = static_cast<int>(em.particles.size());
-            if (currentCount + intPart > maxParts) {
-                intPart = maxParts - currentCount;
-            }
-            for (int i = 0; i < intPart; ++i) {
-                em.particles.push_back(psb_spawn_particle(psb, em.transform, rng_));
-            }
-        }
-
-        psb_tick_particles(em.particles, psb, dt);
-
-        // Particles follow the emitter, except that with TRAIL a particle detaches
-        // into world space once its age reaches TIME (client sub_01098560).
-        {
-            float dx = em.transform[12] - em.prevTransform[12];
-            float dy = em.transform[13] - em.prevTransform[13];
-            float dz = em.transform[14] - em.prevTransform[14];
-            if (dx != 0 || dy != 0 || dz != 0) {
-                for (auto& p : em.particles) {
-                    if (em.trail != 0 && p.age >= em.time) continue;
-                    p.x += dx;
-                    p.y += dy;
-                    p.z += dz;
+            const float angle = totalTime_ * 1.5f;
+            const float c = std::cos(angle), s = std::sin(angle);
+            if (em.rot > 0) {  // ROT: turn with that object
+                for (int col = 0; col < 4; ++col) {
+                    const float x = em.baseTransform[col * 4], z = em.baseTransform[col * 4 + 2];
+                    em.transform[col * 4] = c * x - s * z;
+                    em.transform[col * 4 + 2] = s * x + c * z;
                 }
             }
+            em.transform[12] += 3.0f * c;
+            em.transform[13] += std::sin(totalTime_ * 2.0f);
+            em.transform[14] += 3.0f * s;
         }
 
-        // Record trail history for TRAIL emitters
-        if (em.trail != 0) {
-            // Resize trail history to match particle count
-            em.trailHistory.resize(em.particles.size());
-            for (size_t pi = 0; pi < em.particles.size(); ++pi) {
-                const auto& p = em.particles[pi];
-                float t = p.age / p.maxLife;
-                auto c = psb_lerp_color(psb, t);
-                float sz = psb_lerp_size(p, psb, t);
-                em.trailHistory[pi].push_back({p.x, p.y, p.z, c.r, c.g, c.b, c.a, sz});
-                // Keep max 32 trail points per particle
-                if (em.trailHistory[pi].size() > 32)
-                    em.trailHistory[pi].erase(em.trailHistory[pi].begin());
+        // Particles follow the emitter, unless TRAIL detached them.
+        const float dx = em.transform[12] - em.prevTransform[12];
+        const float dy = em.transform[13] - em.prevTransform[13];
+        const float dz = em.transform[14] - em.prevTransform[14];
+        if (dx != 0 || dy != 0 || dz != 0) {
+            for (auto& p : em.sim.particles) {
+                if (em.trail != 0 && p.maxLife >= em.time) continue;
+                p.x += dx;
+                p.y += dy;
+                p.z += dz;
             }
         }
+
+        if (em.disabled) continue;
+        em.sim.loop = forceLoop_ || em.loop != 0;
+        em.sim.emissionScale = emissionScale_;
+        if (em.sim.dead && em.sim.loop) em.sim.restart();
+        em.sim.update(em.psb, em.transform, clock_, rng_);
     }
     update();
 }
@@ -307,7 +247,7 @@ void ParticleGLWidget::resizeGL(int w, int h) {
     float aspect = h > 0 ? static_cast<float>(w) / h : 1.0f;
     float fov = 45.0f * DEG_TO_RAD;
     float f = 1.0f / std::tan(fov * 0.5f);
-    float n = 0.1f, fa = 1000.0f;
+    float n = 0.1f, fa = 10000.0f;
     GLfloat proj[16] = {};
     proj[0] = f/aspect; proj[5] = f;
     proj[10] = (fa+n)/(n-fa); proj[11] = -1.0f;
@@ -327,10 +267,11 @@ void ParticleGLWidget::paintGL() {
     // Grid + axes
     if (showGrid_) {
         glDisable(GL_BLEND);
-        int gridSize = std::max(5, static_cast<int>(zoom_ * 0.5f));
+        const int gridStep = zoom_ > 600.0f ? 100 : zoom_ > 60.0f ? 10 : 1;
+        const int gridSize = std::max(5, static_cast<int>(zoom_ * 0.5f) / gridStep) * gridStep;
         glBegin(GL_LINES);
         glColor4f(0.3f, 0.3f, 0.3f, 0.5f);
-        for (int i = -gridSize; i <= gridSize; ++i) {
+        for (int i = -gridSize; i <= gridSize; i += gridStep) {
             glVertex3f(float(i),0,float(-gridSize)); glVertex3f(float(i),0,float(gridSize));
             glVertex3f(float(-gridSize),0,float(i)); glVertex3f(float(gridSize),0,float(i));
         }
@@ -373,7 +314,9 @@ void ParticleGLWidget::paintGL() {
             if (em.dmin > 0.0f && distSq < em.dmin * em.dmin) continue;
         }
 
-        const float emitterScale = 1.0f;
+        // The values now: the animation track can change them
+        const lu::assets::PsbEmitterInfo& info = em.sim.info(psb);
+        const float emitterRotation = lu::assets::psb_emitter_rotation(info);
 
         // Blend mode: LU maps *EBLENDMODE to a render batch (sub_01092380) and each batch
         // has its own NiAlphaProperty (ParticleSubmitBuffer, sub_010c7a80). Depth test is on
@@ -404,13 +347,13 @@ void ParticleGLWidget::paintGL() {
         }
 
         // DS: sort particles back-to-front by camera distance
-        std::vector<size_t> particleOrder(em.particles.size());
-        for (size_t i = 0; i < em.particles.size(); ++i) particleOrder[i] = i;
+        std::vector<size_t> particleOrder(em.sim.particles.size());
+        for (size_t i = 0; i < em.sim.particles.size(); ++i) particleOrder[i] = i;
         if (em.ds != 0) {
             std::sort(particleOrder.begin(), particleOrder.end(),
                 [&](size_t a, size_t b) {
-                    const auto& pa = em.particles[a];
-                    const auto& pb = em.particles[b];
+                    const auto& pa = em.sim.particles[a];
+                    const auto& pb = em.sim.particles[b];
                     float da = (pa.x-camX)*(pa.x-camX) + (pa.y-camY)*(pa.y-camY) + (pa.z-camZ)*(pa.z-camZ);
                     float db = (pb.x-camX)*(pb.x-camX) + (pb.y-camY)*(pb.y-camY) + (pb.z-camZ)*(pb.z-camZ);
                     return da > db; // far first
@@ -424,18 +367,25 @@ void ParticleGLWidget::paintGL() {
              particleMode == lu::assets::ParticleMode::VelocityStreakNoDrag);
 
         for (size_t pi : particleOrder) {
-            const auto& p = em.particles[pi];
-            float t = p.age / p.maxLife;
-            auto c = psb_lerp_color(psb, t);
-            float sz = psb_lerp_size(p, psb, t) * emitterScale; // SE: scale by emitter
-            int texIdx = psb_texture_index(psb, p);
+            const auto& p = em.sim.particles[pi];
+            float t = p.maxLife > 0.0f ? p.shownAge / p.maxLife : 0.0f;
+            auto c = psb_lerp_color(info, t);
+            float sz = psb_lerp_size(p, info, t);
+            const float hw = sz * info.scale[0], hh = sz * info.scale[1];
 
+            // A track key has its own texture list; the file's is the edited view.
+            const bool tracked = em.sim.trackInfo.has_value();
+            const int frames = static_cast<int>(tracked ? info.assets.size() : psb.texture_uv_rects.size());
+            const int texIdx = psb_texture_index(info, p, frames);
             float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-            if (em.hasTexture && texIdx >= 0 && texIdx < static_cast<int>(psb.texture_uv_rects.size())) {
-                u0 = psb.texture_uv_rects[texIdx].u_min;
-                v0 = psb.texture_uv_rects[texIdx].v_min;
-                u1 = psb.texture_uv_rects[texIdx].u_max;
-                v1 = psb.texture_uv_rects[texIdx].v_max;
+            if (em.hasTexture && texIdx < frames) {
+                if (tracked) {
+                    const auto& uv = info.assets[texIdx].uv;
+                    u0 = uv[0]; v0 = uv[1]; u1 = uv[2]; v1 = uv[3];
+                } else {
+                    const auto& uv = psb.texture_uv_rects[texIdx];
+                    u0 = uv.u_min; v0 = uv.v_min; u1 = uv.u_max; v1 = uv.v_max;
+                }
             }
 
             glColor4f(c.r, c.g, c.b, c.a);
@@ -452,13 +402,13 @@ void ParticleGLWidget::paintGL() {
                     glRotatef(orbitPitch_, 1, 0, 0);
                     glBegin(GL_QUADS);
                     if (em.hasTexture) {
-                        glTexCoord2f(u0,v1); glVertex3f(-sz,-sz,0);
-                        glTexCoord2f(u1,v1); glVertex3f( sz,-sz,0);
-                        glTexCoord2f(u1,v0); glVertex3f( sz, sz,0);
-                        glTexCoord2f(u0,v0); glVertex3f(-sz, sz,0);
+                        glTexCoord2f(u0,v1); glVertex3f(-hw,-hh,0);
+                        glTexCoord2f(u1,v1); glVertex3f( hw,-hh,0);
+                        glTexCoord2f(u1,v0); glVertex3f( hw, hh,0);
+                        glTexCoord2f(u0,v0); glVertex3f(-hw, hh,0);
                     } else {
-                        glVertex3f(-sz,-sz,0); glVertex3f(sz,-sz,0);
-                        glVertex3f(sz,sz,0); glVertex3f(-sz,sz,0);
+                        glVertex3f(-hw,-hh,0); glVertex3f(hw,-hh,0);
+                        glVertex3f(hw,hh,0); glVertex3f(-hw,hh,0);
                     }
                     glEnd();
                     glPopMatrix();
@@ -480,8 +430,8 @@ void ParticleGLWidget::paintGL() {
                     if (rLen > 0.001f) { rx /= rLen; ry /= rLen; rz /= rLen; }
 
                     // Streak length proportional to speed, width = sz
-                    float halfW = sz * 0.5f;
-                    float halfL = sz + speed * 0.05f; // stretch by velocity
+                    float halfW = hw * 0.5f;
+                    float halfL = hh + speed * 0.05f; // stretch by velocity
 
                     // 4 corners: along velocity ± halfL, perpendicular ± halfW
                     float x0 = p.x - dirX * halfL - rx * halfW;
@@ -518,17 +468,17 @@ void ParticleGLWidget::paintGL() {
                 // flags apply (>= 0) or not; it is not a mode. Camera-facing here.
                 glRotatef(orbitYaw_, 0, 1, 0);
                 glRotatef(orbitPitch_, 1, 0, 0);
-                glRotatef(p.rotation / DEG_TO_RAD, 0, 0, 1);
+                glRotatef((p.rotation + emitterRotation) / DEG_TO_RAD, 0, 0, 1);
 
                 glBegin(GL_QUADS);
                 if (em.hasTexture) {
-                    glTexCoord2f(u0,v1); glVertex3f(-sz,-sz,0);
-                    glTexCoord2f(u1,v1); glVertex3f( sz,-sz,0);
-                    glTexCoord2f(u1,v0); glVertex3f( sz, sz,0);
-                    glTexCoord2f(u0,v0); glVertex3f(-sz, sz,0);
+                    glTexCoord2f(u0,v1); glVertex3f(-hw,-hh,0);
+                    glTexCoord2f(u1,v1); glVertex3f( hw,-hh,0);
+                    glTexCoord2f(u1,v0); glVertex3f( hw, hh,0);
+                    glTexCoord2f(u0,v0); glVertex3f(-hw, hh,0);
                 } else {
-                    glVertex3f(-sz,-sz,0); glVertex3f(sz,-sz,0);
-                    glVertex3f(sz,sz,0); glVertex3f(-sz,sz,0);
+                    glVertex3f(-hw,-hh,0); glVertex3f(hw,-hh,0);
+                    glVertex3f(hw,hh,0); glVertex3f(-hw,hh,0);
                 }
                 glEnd();
                 glPopMatrix();
@@ -538,30 +488,6 @@ void ParticleGLWidget::paintGL() {
         if (em.hasTexture) {
             glBindTexture(GL_TEXTURE_2D, 0);
             glDisable(GL_TEXTURE_2D);
-        }
-
-        // Trail rendering — camera-facing ribbon strips with width from particle size
-        if (em.trail != 0 && !em.trailHistory.empty()) {
-            glDisable(GL_TEXTURE_2D);
-            for (size_t pi = 0; pi < em.trailHistory.size(); ++pi) {
-                const auto& trail = em.trailHistory[pi];
-                if (trail.size() < 2) continue;
-                glBegin(GL_QUAD_STRIP);
-                for (size_t ti = 0; ti < trail.size(); ++ti) {
-                    const auto& tp = trail[ti];
-                    float trailFade = static_cast<float>(ti) / static_cast<float>(trail.size() - 1);
-                    float w = tp.size * lu::assets::PSB_SIZE_SCALE * trailFade * emitterScale;
-                    glColor4f(tp.r, tp.g, tp.b, tp.a * trailFade);
-                    // Camera-facing ribbon: offset perpendicular to view direction
-                    float upX = std::sin(orbitYaw_ * DEG_TO_RAD) * std::sin(orbitPitch_ * DEG_TO_RAD);
-                    float upY = std::cos(orbitPitch_ * DEG_TO_RAD);
-                    float upZ = std::cos(orbitYaw_ * DEG_TO_RAD) * std::sin(orbitPitch_ * DEG_TO_RAD);
-                    // Simplified: use world Y as up for ribbon
-                    glVertex3f(tp.x - w * 0.1f, tp.y + w, tp.z);
-                    glVertex3f(tp.x + w * 0.1f, tp.y - w, tp.z);
-                }
-                glEnd();
-            }
         }
 
         glDepthMask(GL_TRUE);
@@ -618,16 +544,31 @@ void ParticleGLWidget::wheelEvent(QWheelEvent* e) {
 void ParticleGLWidget::frameAllEmitters() {
     if (emitters_.empty()) return;
 
-    // Compute bounding box of all emitter positions
+    // Bounding box of the emitters, and of the sprites they show in the first 2 s
     float minX = 1e9f, minY = 1e9f, minZ = 1e9f;
     float maxX = -1e9f, maxY = -1e9f, maxZ = -1e9f;
+    auto add = [&](float x, float y, float z, float r) {
+        minX = std::min(minX, x - r); maxX = std::max(maxX, x + r);
+        minY = std::min(minY, y - r); maxY = std::max(maxY, y + r);
+        minZ = std::min(minZ, z - r); maxZ = std::max(maxZ, z + r);
+    };
     for (const auto& em : emitters_) {
-        float x = em.transform[12];
-        float y = em.transform[13];
-        float z = em.transform[14];
-        minX = std::min(minX, x); maxX = std::max(maxX, x);
-        minY = std::min(minY, y); maxY = std::max(maxY, y);
-        minZ = std::min(minZ, z); maxZ = std::max(maxZ, z);
+        add(em.baseTransform[12], em.baseTransform[13], em.baseTransform[14], 0.0f);
+        if (em.disabled) continue;
+        lu::assets::PsbEmitter trial;
+        lu::assets::PsbClock clock;
+        std::mt19937 rng(1);
+        for (int i = 0; i < 40; ++i) {
+            clock.advance(0.05f);
+            trial.update(em.psb, em.baseTransform, clock, rng);
+            const auto& info = trial.info(em.psb);
+            const float scale = std::max(std::abs(info.scale[0]), std::abs(info.scale[1]));
+            for (const auto& p : trial.particles) {
+                const float t = p.maxLife > 0.0f ? p.shownAge / p.maxLife : 0.0f;
+                if (psb_lerp_color(info, t).a < 0.05f) continue;  // can't be seen
+                add(p.x, p.y, p.z, std::abs(psb_lerp_size(p, info, t)) * scale);
+            }
+        }
     }
 
     // Center pan on the midpoint
@@ -637,7 +578,12 @@ void ParticleGLWidget::frameAllEmitters() {
 
     // Set zoom to fit the bounding box with some margin
     float extent = std::max({maxX - minX, maxY - minY, maxZ - minZ, 2.0f});
-    zoom_ = extent * 2.0f;
+    zoom_ = extent * 1.5f;
+    // An emitter is not drawn from further away than its DIST: start nearer than that.
+    float reach = 0.0f;
+    for (const auto& em : emitters_)
+        if (!em.disabled) reach = std::max(reach, em.dist);
+    if (reach > 0.0f) zoom_ = std::min(zoom_, reach * 0.8f);
     zoom_ = std::clamp(zoom_, 1.0f, 5000.0f);
 
     update();

@@ -14,30 +14,24 @@ Supports both single PSB emitter files and multi-emitter effect .txt files.
 
 ### Features
 
-**Simulation (matches LU client 1:1):**
-- Emission rate with fractional accumulator and max_particles cap (FUN_010d2f90)
-- Per-particle randomized sizes: lerp(variation, base, random) for birth/mid/death (FUN_01097c60)
-- Lifetime: lerp(life_min, life_var, random) with age counting up (FUN_01097c60)
-- Velocity: lerp(vel_min, vel_var, random) distributed within emission volume (FUN_01097c60)
-- 3-phase color interpolation: initial -> transitional 1 -> transitional 2 -> final (FUN_0109bb30)
-- 2-phase size interpolation at scale_ratio threshold (FUN_0109bb30)
-- Gravity: velocity.y += gravity * dt (FUN_01093fc0)
-- Drag: velocity += velocity * drag * dt (FUN_01093fc0)
-- Skip drag/forces when flags & 0x100 (FUN_0109bb30)
-- Spin direction from flags: 0x200000 = always positive, 0x400000 = always negative
-- Particle mode decode from PSB flags (FUN_010cdbf0)
-- Emission volumes: point, box, sphere, cone, cylinder
+**Simulation:** lu-assets' `psb_simulator`, written from the 1.10.64 client's code. Its [README](https://github.com/LU-Rebuilt/lu-assets/blob/main/src/forkparticle/psb/README.md#simulation-details) has the details.
+- The client's fixed 1/60 s step, and its order of spawning, ageing and moving
+- All 13 emission volumes, and particles that follow a path curve
+- Animation tracks, including what happens when one ends with or without LOOP
+- Drag, point forces and gravity; spin; size and color phases; flipbook textures
+- Burst and pre-start are ignored, as in the client
+
+Not simulated: child emitters, RSX mirroring, distance fading, and 3D model particles (drawn as sprites). How the client draws velocity streaks has not been traced, so their length here is a guess.
 
 **Rendering:**
 - Particle mode rendering: billboard (modes 0-4), velocity-aligned streak (modes 2, 5)
-- 6 facing modes from effect file: camera billboard, world X/Y/Z, emitter-relative, radial
 - Blending as LU draws it: *EBLENDMODE picks one of five render batches (sub_01092380 / sub_010c7a80): 1 = ONE/ONE, 6 = SRCALPHA/ONE, 4 = alpha blend with alpha test and depth write, others = alpha blend
 - Textured billboarded quads with DDS texture loading (DXT1/3/5 software decode)
 - Sprite atlas UV rect support for texture page sub-regions
-- Trail rendering with camera-facing ribbon strips and alpha fade
+- TRAIL: particles stay behind when the emitter moves
 - Distance culling (DIST/DMIN from effect file)
 - Distance sorting (DS flag: back-to-front particle order)
-- Scale by emitter (SE flag: particle size * emitter scale)
+- Sprite width, height and rotation from *SCALE and *ROTATION
 
 **Effect file support:**
 - All tags: EMITTERNAME, TRANSFORM, FACING, ROT, TRAIL, TIME, DS, SE, MT, DIST, DMIN, PRIO, LOOP
@@ -81,7 +75,7 @@ Supports both single PSB emitter files and multi-emitter effect .txt files.
 
 - **Speed** — Playback speed multiplier (0.1x - 10x)
 - **Emission** — Emission rate multiplier (0.1x - 20x)
-- **Force Loop** — Continuously re-emit particles
+- **Force Loop** — Restart emitters when their animation track ends, even without LOOP. Off, an emitter without LOOP disappears then, as in the game
 - **Grid** — Show/hide ground grid and axes
 - **Emitter Motion** — Preview particles on a moving emitter (orbit + bob)
 

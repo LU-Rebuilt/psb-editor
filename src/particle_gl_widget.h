@@ -18,13 +18,6 @@ namespace psb_editor {
 
 using Particle = lu::assets::PsbParticle;
 
-// Trail history entry for a single particle
-struct TrailPoint {
-    float x, y, z;
-    float r, g, b, a;
-    float size;
-};
-
 // One emitter instance with its own PSB, particles, and texture
 struct EmitterInstance {
     lu::assets::PsbFile psb;
@@ -32,25 +25,20 @@ struct EmitterInstance {
     float transform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     float baseTransform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // original from effect file
     float prevTransform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // previous frame for motion delta
-    std::vector<Particle> particles;
-    float emitAccum = 0.0f;
+    lu::assets::PsbEmitter sim; // the particles, and the client's rules for them
     bool disabled = false;      // the client would not create this emitter
-    float time = 0.0f;          // TIME: with TRAIL, age at which particles detach
+    float time = 0.0f;          // TIME: with TRAIL, the lifetime from which particles detach
 
     // Effect file flags
     int facing = 0;             // FACING: >= 0 uses the .psb's facing flags; < 0 leaves them
-    int trail = 0;              // TRAIL: particles detach into world space at TIME
-    int loop = 0;               // LOOP: override loop behavior
-    int rot = 1;                // ROT: apply the TRANSFORM rotation
+    int trail = 0;              // TRAIL: particles that live at least TIME stay behind when the emitter moves
+    int loop = 0;               // LOOP: restart when the animation track ends
+    int rot = 1;                // ROT: turn with the object the effect is attached to
     int ds = 0;                 // DS: stored by the client, no reader found
     int se = 0;                 // SE: the client does not create the emitter
     int mt = 0;                 // MT: snap to terrain, flatten rotation
     float dist = 0.0f;          // DIST: max render distance
     float dmin = 0.0f;          // DMIN: min render distance
-
-    // Per-particle trail history (only when trail=1)
-    // Maps particle index to ring buffer of recent positions
-    std::vector<std::vector<TrailPoint>> trailHistory;
 
     GLuint textureId = 0;
     bool hasTexture = false;
@@ -127,6 +115,7 @@ private:
     QTimer tickTimer_;
     QElapsedTimer elapsed_;
     float totalTime_ = 0.0f;
+    lu::assets::PsbClock clock_;
 
     // Camera
     float orbitYaw_ = 30.0f;

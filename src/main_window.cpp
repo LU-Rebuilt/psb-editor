@@ -158,6 +158,8 @@ MainWindow::MainWindow(QWidget* parent)
 
     auto* loopCheck = new QCheckBox("Force Loop");
     loopCheck->setChecked(true);
+    loopCheck->setToolTip("Restart emitters when their animation track ends, even without LOOP.\n"
+                          "Off: as in the game, an emitter without LOOP disappears then.");
     toolbar->addWidget(loopCheck);
     connect(loopCheck, &QCheckBox::toggled, [this](bool checked) {
         glWidget_->setForceLoop(checked);
@@ -197,7 +199,8 @@ MainWindow::MainWindow(QWidget* parent)
             "  Space: Play/Pause\n"
             "  Ctrl+Z / Ctrl+Shift+Z: Undo/Redo\n\n"
             "Toolbar Toggles:\n"
-            "  Force Loop: Continuously re-emit particles\n"
+            "  Force Loop: Restart emitters when their animation\n"
+            "    track ends, even without LOOP\n"
             "  Grid: Show/hide ground grid and axes\n"
             "  Emitter Motion: Preview particles on a moving\n"
             "    emitter (orbit + bob) to test ROT/MT/Trail");
@@ -300,6 +303,7 @@ bool MainWindow::openFile(const QString& path) {
     setWindowTitle(QString("PSB Editor - %1").arg(QFileInfo(path).fileName()));
 
     glWidget_->loadEmitter(psb_);
+    glWidget_->frameAllEmitters();
     buildTree();
 
     layoutDirty_ = false;
@@ -830,8 +834,8 @@ void MainWindow::buildTree() {
                 .arg(ee.facing >= 0 ? "Use the PSB's facing flags" : "Keep the instance's facing").arg(ee.facing));
 
             // Boolean flags — show with descriptions
-            addReadonly(props, "Rotate (ROT)", ee.rot > 0 ? "Yes — TRANSFORM rotation applied" : "No — position only");
-            addReadonly(props, "Trail (TRAIL)", ee.trail > 0 ? "Yes — particles detach into world space at TIME" : "No");
+            addReadonly(props, "Rotate (ROT)", ee.rot > 0 ? "Yes — turns with the object it is attached to" : "No — follows its position only");
+            addReadonly(props, "Trail (TRAIL)", ee.trail > 0 ? "Yes — particles that live at least TIME stay behind" : "No");
             addReadonly(props, "DS", ee.ds > 0 ? "Set (no reader in the client)" : "No");
             addReadonly(props, "SE", ee.se > 0 ? "Set — the client does not create this emitter" : "No");
             addReadonly(props, "Terrain Snap (MT)", ee.mt > 0 ? "Yes — snapped to terrain, rotation flattened" : "No");
@@ -936,8 +940,8 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
 
     // Rotation & Drag
     auto* rot = makeSection("Rotation / Drag");
-    addFloat(rot, "Rotation Min (*PROTMIN)", p.rot_min, "deg");
-    addFloat(rot, "Rotation Variance (*PROTVAR)", p.rot_var, "deg/s");
+    addFloat(rot, "Rotation Min (*PROTMIN)", p.rot_min, "rad/s");
+    addFloat(rot, "Rotation Variance (*PROTVAR)", p.rot_var, "rad/s");
     addFloat(rot, "Drag (*PDRAG)", p.drag);
     addFloat(rot, "Rotation X (*ROTATION[0])", p.rotation[0], "deg");
     addFloat(rot, "Rotation Y (*ROTATION[1])", p.rotation[1], "deg");
@@ -949,7 +953,7 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
     emitter->setExpanded(true);
     addFloat(emitter, "Emit Rate (*ERATE)", p.emit_rate, "/s");
     addFloat(emitter, "Gravity (*EGRAVITY)", p.gravity, "u/s2");
-    addFloat(emitter, "Cone Radius (*ECONERAD)", p.cone_radius, "deg");
+    addFloat(emitter, "Cone Radius (*ECONERAD)", p.cone_radius, "spread at 10 units");
     addFloat(emitter, "Max Particles (*EMAXPARTICLE)", p.max_particles);
     addFloat(emitter, "Plane W (*EPLANEW)", p.plane_w);
     addFloat(emitter, "Plane H (*EPLANEH)", p.plane_h);
@@ -1078,12 +1082,12 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
             addFloat(kfItem, "Initial Scale", kf.initial_scale);
             addFloat(kfItem, "Trans Scale", kf.trans_scale);
             addFloat(kfItem, "Final Scale", kf.final_scale);
-            addFloat(kfItem, "Rot Min", kf.rot_min, "deg");
-            addFloat(kfItem, "Rot Var", kf.rot_var, "deg/s");
+            addFloat(kfItem, "Rot Min", kf.rot_min, "rad/s");
+            addFloat(kfItem, "Rot Var", kf.rot_var, "rad/s");
             addFloat(kfItem, "Drag", kf.drag);
             addFloat(kfItem, "Emit Rate", kf.emit_rate, "/s");
             addFloat(kfItem, "Gravity", kf.gravity, "u/s2");
-            addFloat(kfItem, "Cone Radius", kf.cone_radius, "deg");
+            addFloat(kfItem, "Cone Radius", kf.cone_radius, "spread at 10 units");
             addFloat(kfItem, "Max Particles", kf.max_particles);
             if (!kf.assets.empty())
                 addReadonly(kfItem, "Textures", QString::number(kf.assets.size()));
