@@ -11,8 +11,12 @@
 #include <QMouseEvent>
 #include <QWheelEvent>
 
-#include <vector>
+#include <array>
+#include <map>
 #include <random>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace psb_editor {
 
@@ -22,12 +26,9 @@ using Particle = lu::assets::PsbParticle;
 struct EmitterInstance {
     lu::assets::PsbFile psb;
     std::vector<uint8_t> originalData;
-    float transform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-    float baseTransform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // original from effect file
-    float object[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // rotation of what it is attached to
-    float prevTransform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // previous frame for motion delta
-    lu::assets::PsbEmitter sim; // the particles, and the client's rules for them
-    bool disabled = false;      // the client would not create this emitter
+    float transform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};  // TRANSFORM
+    std::string name;           // EMITTERNAME, by which child emitters are found
+    bool disabled = false;      // the client does not load this emitter's .psb
     float time = 0.0f;          // TIME: with TRAIL, the lifetime from which particles detach
 
     // Effect file flags
@@ -36,7 +37,7 @@ struct EmitterInstance {
     int loop = 0;               // LOOP: restart when the animation track ends
     int rot = 1;                // ROT: turn with the object the effect is attached to
     int ds = 0;                 // DS: stored by the client, no reader found
-    int se = 0;                 // SE: the client does not create the emitter
+    int se = 0;                 // SE: sub-emitter, only started by other emitters' particles
     int mt = 0;                 // MT: snap to terrain, flatten rotation
     int rsx = 0;                // RSX: half the particles are mirrored
     float dist = 0.0f;          // DIST: max render distance
@@ -65,7 +66,7 @@ public:
     float playbackSpeed() const { return playbackSpeed_; }
     void setEmissionScale(float scale) { emissionScale_ = scale; }
     float emissionScale() const { return emissionScale_; }
-    void setForceLoop(bool loop) { forceLoop_ = loop; }
+    void setForceLoop(bool loop);
     bool forceLoop() const { return forceLoop_; }
     void setShowGrid(bool show) { showGrid_ = show; update(); }
     bool showGrid() const { return showGrid_; }
@@ -105,6 +106,8 @@ private:
     void tick();
     void loadTextureForEmitter(EmitterInstance& em);
     void clearEmitters();
+    lu::assets::PsbEffectSim makeSim() const;
+    lu::assets::PsbCamera camera() const;
 
     std::vector<EmitterInstance> emitters_;
     lu::assets::PsbFile dummyPsb_; // fallback for empty state
@@ -118,6 +121,15 @@ private:
     QElapsedTimer elapsed_;
     float totalTime_ = 0.0f;
     lu::assets::PsbClock clock_;
+    lu::assets::PsbEffectSim sim_;       // the particles, by the client's rules, in the effect's space
+    bool isEffect_ = false;              // a lone .psb has no DIST to fade by
+
+    // The object the effect is attached to, for the motion preview (column-major).
+    using Matrix = std::array<float, 16>;
+    static constexpr Matrix kStill = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    Matrix object_ = kStill;
+    // TRAIL: particles that stay behind keep the matrix they were born with.
+    std::map<std::pair<uint32_t, uint32_t>, Matrix> left_;   // by emitter and particle id
 
     // Camera
     float orbitYaw_ = 30.0f;

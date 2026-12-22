@@ -30,6 +30,8 @@ void ParticleGLWidget::clearEmitters() {
         if (em.hasTexture) glDeleteTextures(1, &em.textureId);
     }
     doneCurrent();
+    sim_ = {};  // points into emitters_
+    left_.clear();
     emitters_.clear();
 }
 
@@ -43,6 +45,9 @@ void ParticleGLWidget::loadEmitter(const lu::assets::PsbFile& psb) {
     loaded_ = true;
     totalTime_ = 0.0f;
     clock_ = {};
+    isEffect_ = false;
+    sim_ = makeSim();
+    left_.clear();
     makeCurrent();
     loadTextureForEmitter(emitters_[0]);
     doneCurrent();
@@ -70,13 +75,11 @@ void ParticleGLWidget::loadEffect(const lu::assets::EffectFile& effect,
             em.originalData = std::move(data);
         } catch (...) { continue; }
         std::memcpy(em.transform, ee.transform, sizeof(ee.transform));
-        std::memcpy(em.baseTransform, ee.transform, sizeof(ee.transform));
-        std::memcpy(em.prevTransform, ee.transform, sizeof(ee.transform));
+        em.name = ee.name;
         em.time = ee.time;
-        // The client loads a .psb only for a line starting "EMITTERNAME: ", and
-        // does not create an emitter whose SE is set (lu-assets effect README).
-        // Kept here (so the tree's indices line up) but never emits.
-        em.disabled = !ee.loaded || ee.se > 0;
+        // The client loads a .psb only for a line starting "EMITTERNAME: ". Kept here
+        // (so the tree's indices line up) but never emits.
+        em.disabled = !ee.loaded;
         em.facing = ee.facing;
         em.trail = ee.trail;
         em.loop = ee.loop;
@@ -93,6 +96,9 @@ void ParticleGLWidget::loadEffect(const lu::assets::EffectFile& effect,
     loaded_ = true;
     totalTime_ = 0.0f;
     clock_ = {};
+    isEffect_ = true;
+    sim_ = makeSim();
+    left_.clear();
     makeCurrent();
     for (auto& em : emitters_) loadTextureForEmitter(em);
     doneCurrent();
@@ -181,7 +187,49 @@ void ParticleGLWidget::loadTextureForEmitter(EmitterInstance& em) {
     }
 }
 
-// ── Simulation: lu-assets' PsbEmitter does it by the client's rules ─────────
+// ── Simulation: lu-assets' PsbEffectSim does it by the client's rules ───────
+
+lu::assets::PsbEffectSim ParticleGLWidget::makeSim() const {
+    lu::assets::PsbEffectSim sim;
+    for (const auto& em : emitters_) {
+        lu::assets::PsbEffectSource s;
+        s.name = em.name;
+        s.psb = em.disabled ? nullptr : &em.psb;
+        std::copy(em.transform, em.transform + 16, s.transform.begin());
+        s.sub = em.se > 0;
+        s.loop = em.loop > 0;
+        s.rsx = em.rsx > 0;
+        // FACING < 0: the .psb's own facing is not used
+        s.mode = em.facing >= 0 ? lu::assets::decode_particle_mode(em.psb.flags)
+                                : lu::assets::ParticleMode::Billboard;
+        s.dist = em.dist;
+        s.dmin = em.dmin;
+        sim.sources.push_back(std::move(s));
+    }
+    sim.start();
+    return sim;
+}
+
+void ParticleGLWidget::setForceLoop(bool loop) {
+    forceLoop_ = loop;
+    if (loop) sim_.start();  // bring back what has ended
+}
+
+lu::assets::PsbCamera ParticleGLWidget::camera() const {
+    // The rows of paintGL's view rotation: right, up and back.
+    const float a = -orbitPitch_ * DEG_TO_RAD, b = -orbitYaw_ * DEG_TO_RAD;
+    const float ca = std::cos(a), sa = std::sin(a), cb = std::cos(b), sb = std::sin(b);
+    const float right[3] = {cb, 0, sb}, up[3] = {sa * sb, ca, -sa * cb}, back[3] = {-ca * sb, sa, ca * cb};
+    const float pan[3] = {panX_, panY_, panZ_};
+    lu::assets::PsbCamera c;
+    for (int k = 0; k < 3; ++k) {
+        c.right[k] = right[k];
+        c.up[k] = up[k];
+        c.look[k] = -back[k];
+        c.place[k] = pan[k] + back[k] * zoom_;
+    }
+    return c;
+}
 
 void ParticleGLWidget::tick() {
     if (!loaded_ || !playing_) return;
@@ -189,53 +237,43 @@ void ParticleGLWidget::tick() {
     clock_.advance(seconds);
     totalTime_ += seconds;
 
-    for (auto& em : emitters_) {
-        std::memcpy(em.prevTransform, em.transform, sizeof(em.transform));
-        std::memcpy(em.transform, em.baseTransform, sizeof(em.transform));
-        static constexpr float kIdentity[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-        std::memcpy(em.object, kIdentity, sizeof(em.object));
-
-        // Emitter motion preview: as if attached to an object that orbits and bobs
-        if (emitterMotion_) {
-            const float angle = totalTime_ * 1.5f;
-            const float c = std::cos(angle), s = std::sin(angle);
-            if (em.rot > 0) {  // ROT: turn with that object
-                em.object[0] = c;  em.object[2] = s;
-                em.object[8] = -s; em.object[10] = c;
-                for (int col = 0; col < 4; ++col) {
-                    const float x = em.baseTransform[col * 4], z = em.baseTransform[col * 4 + 2];
-                    em.transform[col * 4] = c * x - s * z;
-                    em.transform[col * 4 + 2] = s * x + c * z;
-                }
-            }
-            em.transform[12] += 3.0f * c;
-            em.transform[13] += std::sin(totalTime_ * 2.0f);
-            em.transform[14] += 3.0f * s;
-        }
-
-        // Particles follow the emitter, unless TRAIL detached them.
-        const float dx = em.transform[12] - em.prevTransform[12];
-        const float dy = em.transform[13] - em.prevTransform[13];
-        const float dz = em.transform[14] - em.prevTransform[14];
-        if (dx != 0 || dy != 0 || dz != 0) {
-            for (auto& p : em.sim.particles) {
-                if (em.trail != 0 && p.maxLife >= em.time) continue;
-                p.x += dx;
-                p.y += dy;
-                p.z += dz;
-            }
-        }
-
-        if (em.disabled) continue;
-        em.sim.loop = forceLoop_ || em.loop != 0;
-        em.sim.emissionScale = emissionScale_;
-        em.sim.rsx = em.rsx != 0;
-        // FACING < 0: the .psb's own facing is not used
-        em.sim.mode = em.facing >= 0 ? lu::assets::decode_particle_mode(em.psb.flags)
-                                     : lu::assets::ParticleMode::Billboard;
-        if (em.sim.dead && em.sim.loop) em.sim.restart();
-        em.sim.update(em.psb, em.transform, clock_, rng_);
+    // Emitter motion preview: as if attached to an object that orbits and bobs
+    object_ = kStill;
+    if (emitterMotion_) {
+        const float angle = totalTime_ * 1.5f, c = std::cos(angle), s = std::sin(angle);
+        object_ = {c, 0, s, 0, 0, 1, 0, 0, -s, 0, c, 0, 3.0f * c, std::sin(totalTime_ * 2.0f), 3.0f * s, 1};
     }
+
+    // Edits in the tree take effect at once.
+    for (size_t i = 0; i < emitters_.size() && i < sim_.sources.size(); ++i) {
+        const auto& em = emitters_[i];
+        sim_.sources[i].mode = em.facing >= 0 ? lu::assets::decode_particle_mode(em.psb.flags)
+                                              : lu::assets::ParticleMode::Billboard;
+        for (auto& r : sim_.running)
+            if (r.source == i) r.emitter.mode = sim_.sources[i].mode;
+    }
+    sim_.forceLoop = forceLoop_;
+    sim_.emissionScale = emissionScale_;
+
+    // The camera, in the effect's space.
+    const auto cam = camera();
+    float local[3] = {};
+    for (int k = 0; k < 3; ++k)
+        for (int n = 0; n < 3; ++n) local[k] += object_[k * 4 + n] * (cam.place[n] - object_[12 + n]);
+    sim_.update(clock_, isEffect_ ? local : nullptr, rng_);
+
+    std::map<std::pair<uint32_t, uint32_t>, Matrix> left;
+    for (const auto& r : sim_.running) {
+        const auto& em = emitters_[r.source];
+        if (em.trail == 0) continue;
+        for (const auto& p : r.emitter.particles) {
+            if (p.maxLife < em.time) continue;
+            const auto key = std::make_pair(r.id, p.id);
+            const auto it = left_.find(key);
+            left[key] = it != left_.end() ? it->second : object_;
+        }
+    }
+    left_ = std::move(left);
     update();
 }
 
@@ -295,41 +333,37 @@ void ParticleGLWidget::paintGL() {
     // SE: extract emitter scale for particles that inherit it
     // DS: sort emitters by priority before rendering
     // Build render order (PRIO sorting)
-    std::vector<size_t> renderOrder(emitters_.size());
-    for (size_t i = 0; i < emitters_.size(); ++i) renderOrder[i] = i;
-    std::sort(renderOrder.begin(), renderOrder.end(), [this](size_t a, size_t b) {
-        // Lower priority renders first (background)
-        return emitters_[a].psb.blend_mode < emitters_[b].psb.blend_mode;
+    std::vector<size_t> renderOrder(sim_.running.size());
+    for (size_t i = 0; i < renderOrder.size(); ++i) renderOrder[i] = i;
+    std::stable_sort(renderOrder.begin(), renderOrder.end(), [this](size_t a, size_t b) {
+        // Lower blend modes render first (background)
+        return emitters_[sim_.running[a].source].psb.blend_mode < emitters_[sim_.running[b].source].psb.blend_mode;
     });
 
-    // The camera, from the view matrix: its rows are right, up and back.
-    float view[16];
-    glGetFloatv(GL_MODELVIEW_MATRIX, view);
-    lu::assets::PsbCamera camera;
-    for (int k = 0; k < 3; ++k) {
-        camera.right[k] = view[k * 4];
-        camera.up[k] = view[k * 4 + 1];
-        camera.look[k] = -view[k * 4 + 2];
-        camera.place[k] = -(view[k * 4] * view[12] + view[k * 4 + 1] * view[13] + view[k * 4 + 2] * view[14]);
-    }
+    const lu::assets::PsbCamera camera = this->camera();
     const float camX = camera.place[0], camY = camera.place[1], camZ = camera.place[2];
+    // A matrix with another object's rotation left out, for ROT 0
+    auto placed = [](const Matrix& object, bool turns) {
+        if (turns) return object;
+        Matrix m = kStill;
+        std::copy(object.begin() + 12, object.end(), m.begin() + 12);
+        return m;
+    };
+    auto turn = [](const Matrix& m, float x, float y, float z, float w) {
+        return std::array<float, 3>{m[0] * x + m[4] * y + m[8] * z + m[12] * w,
+                                    m[1] * x + m[5] * y + m[9] * z + m[13] * w,
+                                    m[2] * x + m[6] * y + m[10] * z + m[14] * w};
+    };
 
     for (size_t ei : renderOrder) {
-        const auto& em = emitters_[ei];
+        const auto& run = sim_.running[ei];
+        const auto& em = emitters_[run.source];
         const auto& psb = em.psb;
-
-        // DIST/DMIN culling — skip emitter if camera is outside distance range
-        if (em.dist > 0.0f || em.dmin > 0.0f) {
-            float dx = camX - em.transform[12];
-            float dy = camY - em.transform[13];
-            float dz = camZ - em.transform[14];
-            float distSq = dx*dx + dy*dy + dz*dz;
-            if (em.dist > 0.0f && distSq > em.dist * em.dist) continue;
-            if (em.dmin > 0.0f && distSq < em.dmin * em.dmin) continue;
-        }
+        const auto& particles = run.emitter.particles;
+        if (!run.visible || run.fade.alpha <= 0.0f || particles.empty()) continue;
 
         // The values now: the animation track can change them
-        const lu::assets::PsbEmitterInfo& info = em.sim.info(psb);
+        const lu::assets::PsbEmitterInfo& info = run.emitter.info(psb);
 
         // Blend mode: LU maps *EBLENDMODE to a render batch (sub_01092380) and each batch
         // has its own NiAlphaProperty (ParticleSubmitBuffer, sub_010c7a80). Depth test is on
@@ -360,13 +394,13 @@ void ParticleGLWidget::paintGL() {
         }
 
         // DS: sort particles back-to-front by camera distance
-        std::vector<size_t> particleOrder(em.sim.particles.size());
-        for (size_t i = 0; i < em.sim.particles.size(); ++i) particleOrder[i] = i;
+        std::vector<size_t> particleOrder(particles.size());
+        for (size_t i = 0; i < particles.size(); ++i) particleOrder[i] = i;
         if (em.ds != 0) {
             std::sort(particleOrder.begin(), particleOrder.end(),
                 [&](size_t a, size_t b) {
-                    const auto& pa = em.sim.particles[a];
-                    const auto& pb = em.sim.particles[b];
+                    const auto& pa = particles[a];
+                    const auto& pb = particles[b];
                     float da = (pa.x-camX)*(pa.x-camX) + (pa.y-camY)*(pa.y-camY) + (pa.z-camZ)*(pa.z-camZ);
                     float db = (pb.x-camX)*(pb.x-camX) + (pb.y-camY)*(pb.y-camY) + (pb.z-camZ)*(pb.z-camZ);
                     return da > db; // far first
@@ -376,13 +410,25 @@ void ParticleGLWidget::paintGL() {
         const bool rectangle = lu::assets::psb_is_rectangle(psb);
 
         for (size_t pi : particleOrder) {
-            const auto& p = em.sim.particles[pi];
+            auto p = particles[pi];
+            // Out of the effect's space, by the object it is attached to
+            const auto left = left_.find({run.id, p.id});
+            const Matrix object = placed(left != left_.end() ? left->second : object_, em.rot > 0);
+            const auto place = turn(object, p.x, p.y, p.z, 1), velocity = turn(object, p.vx, p.vy, p.vz, 0);
+            p.x = place[0]; p.y = place[1]; p.z = place[2];
+            p.vx = velocity[0]; p.vy = velocity[1]; p.vz = velocity[2];
+            Matrix emitter = kStill;
+            for (int k = 0; k < 4; ++k) {
+                const float* a = &run.transform[k * 4];
+                const auto axis = turn(object, a[0], a[1], a[2], k == 3 ? 1.0f : 0.0f);
+                std::copy(axis.begin(), axis.end(), emitter.begin() + k * 4);
+            }
             float t = p.maxLife > 0.0f ? p.shownAge / p.maxLife : 0.0f;
             auto c = psb_lerp_color(info, t);
             float sz = psb_lerp_size(p, info, t);
 
             // A track key has its own texture list; the file's is the edited view.
-            const bool tracked = em.sim.trackInfo.has_value();
+            const bool tracked = run.emitter.trackInfo.has_value();
             const int frames = static_cast<int>(tracked ? info.assets.size() : psb.texture_uv_rects.size());
             const int texIdx = psb_texture_index(info, p, frames);
             float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
@@ -396,11 +442,12 @@ void ParticleGLWidget::paintGL() {
                 }
             }
 
-            glColor4f(c.r, c.g, c.b, c.a);
+            const float fade = run.fade.alpha;
+            glColor4f(c.r * fade, c.g * fade, c.b * fade, c.a * fade);
 
             float corner[4][3];
-            lu::assets::psb_sprite_corners(p, info, em.sim.mode, rectangle, sz, em.transform,
-                                           em.object, camera, corner);
+            lu::assets::psb_sprite_corners(p, info, run.emitter.mode, rectangle, sz, emitter.data(),
+                                           object.data(), camera, corner);
             const float uv[4][2] = {{u0, v0}, {u0, v1}, {u1, v0}, {u1, v1}};
             glBegin(GL_QUADS);
             for (int k : {0, 1, 3, 2}) {
@@ -477,24 +524,24 @@ void ParticleGLWidget::frameAllEmitters() {
         minY = std::min(minY, y - r); maxY = std::max(maxY, y + r);
         minZ = std::min(minZ, z - r); maxZ = std::max(maxZ, z + r);
     };
-    for (const auto& em : emitters_) {
-        add(em.baseTransform[12], em.baseTransform[13], em.baseTransform[14], 0.0f);
-        if (em.disabled) continue;
-        lu::assets::PsbEmitter trial;
-        lu::assets::PsbClock clock;
-        std::mt19937 rng(1);
-        for (int i = 0; i < 40; ++i) {
-            clock.advance(0.05f);
-            trial.update(em.psb, em.baseTransform, clock, rng);
-            const auto& info = trial.info(em.psb);
+    lu::assets::PsbEffectSim trial = makeSim();
+    lu::assets::PsbClock clock;
+    std::mt19937 rng(1);
+    for (const auto& r : trial.running) add(r.transform[12], r.transform[13], r.transform[14], 0.0f);
+    for (int i = 0; i < 40; ++i) {
+        clock.advance(0.05f);
+        trial.update(clock, nullptr, rng);
+        for (const auto& r : trial.running) {
+            const auto& info = r.emitter.info(*trial.sources[r.source].psb);
             const float scale = std::max(std::abs(info.scale[0]), std::abs(info.scale[1]));
-            for (const auto& p : trial.particles) {
+            for (const auto& p : r.emitter.particles) {
                 const float t = p.maxLife > 0.0f ? p.shownAge / p.maxLife : 0.0f;
                 if (psb_lerp_color(info, t).a < 0.05f) continue;  // can't be seen
                 add(p.x, p.y, p.z, std::abs(psb_lerp_size(p, info, t)) * scale);
             }
         }
     }
+    if (minX > maxX) add(0, 0, 0, 1);
 
     // Center pan on the midpoint
     panX_ = (minX + maxX) * 0.5f;

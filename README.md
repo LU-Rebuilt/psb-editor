@@ -21,7 +21,8 @@ Supports both single PSB emitter files and multi-emitter effect .txt files.
 - Drag, point forces and gravity; spin; size and color phases; flipbook textures
 - Burst and pre-start are ignored, as in the client
 
-Not simulated: child emitters and distance fading.
+- Child emitters: each particle of a file with a reference asset carries its own copy of that emitter
+- Fading by distance (DIST and DMIN) in effects
 
 **Rendering:**
 - Sprites placed as the client does it: all 10 particle modes, rectangle and diamond shapes, RSX mirroring

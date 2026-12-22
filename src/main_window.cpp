@@ -837,7 +837,7 @@ void MainWindow::buildTree() {
             addReadonly(props, "Rotate (ROT)", ee.rot > 0 ? "Yes — turns with the object it is attached to" : "No — follows its position only");
             addReadonly(props, "Trail (TRAIL)", ee.trail > 0 ? "Yes — particles that live at least TIME stay behind" : "No");
             addReadonly(props, "DS", ee.ds > 0 ? "Set (no reader in the client)" : "No");
-            addReadonly(props, "SE", ee.se > 0 ? "Set — the client does not create this emitter" : "No");
+            addReadonly(props, "Sub-Emitter (SE)", ee.se > 0 ? "Yes — only started by another emitter's particles" : "No");
             addReadonly(props, "Terrain Snap (MT)", ee.mt > 0 ? "Yes — snapped to terrain, rotation flattened" : "No");
             addReadonly(props, "Loop (LOOP)", ee.loop > 0 ? "Yes — restarts when its timeline ends" : "No");
             addReadonly(props, "Mirror (RSX)", ee.rsx > 0 ? "Yes — half the particles mirrored in X" : "No");
