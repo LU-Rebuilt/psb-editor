@@ -89,6 +89,11 @@ MainWindow::MainWindow(QWidget* parent)
     fileMenu->addAction("Save &As...", QKeySequence("Ctrl+Shift+S"),
                         this, &MainWindow::onSaveAs);
     fileMenu->addSeparator();
+    exportAction_ = fileMenu->addAction("&Export Game Files...", this, &MainWindow::onExportGameFiles);
+    exportAction_->setToolTip("Write the .txt and .psb files the game needs for this project");
+    extractAction_ = fileMenu->addAction("E&xtract Package...", this, &MainWindow::onExtractPackage);
+    extractAction_->setToolTip("Write the project, models and textures of this package as separate files");
+    fileMenu->addSeparator();
     fileMenu->addAction("Set Client &Root...", QKeySequence("Ctrl+Shift+R"),
                         this, &MainWindow::onSetClientRoot);
     fileMenu->addSeparator();
@@ -118,6 +123,10 @@ MainWindow::MainWindow(QWidget* parent)
                         this, &MainWindow::onTogglePlay);
     viewMenu->addAction("&Restart", QKeySequence("Ctrl+R"),
                         this, &MainWindow::onRestart);
+    showHiddenAction_ = viewMenu->addAction("Show &Hidden Emitters");
+    showHiddenAction_->setCheckable(true);
+    showHiddenAction_->setToolTip("Also play the emitters that are switched off in a project");
+    connect(showHiddenAction_, &QAction::toggled, this, [this] { preview(false); });
 
     // Playback toolbar
     auto* toolbar = addToolBar("Playback");
@@ -192,7 +201,7 @@ MainWindow::MainWindow(QWidget* parent)
             "  Right drag: Zoom\n"
             "  Scroll wheel: Zoom\n\n"
             "Shortcuts:\n"
-            "  Ctrl+O: Open PSB/Effect\n"
+            "  Ctrl+O: Open an emitter, effect, project or package\n"
             "  Ctrl+S: Save\n"
             "  Ctrl+T: Edit Textures\n"
             "  Ctrl+R: Restart\n"
@@ -213,6 +222,8 @@ MainWindow::MainWindow(QWidget* parent)
     // Status
     statusLabel_ = new QLabel("No file loaded");
     statusBar()->addPermanentWidget(statusLabel_);
+
+    updateActions();
 
     // Restore client root
     QSettings settings;
@@ -242,88 +253,82 @@ bool MainWindow::openFile(const QString& path) {
         }
     }
 
-    // Handle .txt effect files — load full effect with all emitters
-    if (path.endsWith(".txt", Qt::CaseInsensitive)) {
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            QMessageBox::warning(this, "Error", QString("Could not open:\n%1").arg(path));
-            return false;
-        }
-        QString text = file.readAll();
-        auto effect = lu::assets::effect_parse(text.toStdString());
-        if (effect.emitters.empty()) {
-            QMessageBox::warning(this, "Error", "No emitters found in effect file.");
-            return false;
-        }
-
-        currentPath_ = path;
-        undoStack_->clear();
-        setWindowTitle(QString("PSB Editor - %1 (%2 emitters)")
-            .arg(QFileInfo(path).fileName()).arg(effect.emitters.size()));
-
-        effect_ = effect;
-        effectDir_ = QFileInfo(path).absolutePath();
-        isEffect_ = true;
-
-        glWidget_->loadEffect(effect_, effectDir_);
-
-        // Load the first emitter's PSB as the editable primary
-        psb_ = glWidget_->primaryPsb();
-        loaded_ = true;
-        buildTree();
-
-        statusLabel_->setText(
-            QString("Effect: %1 emitters").arg(effect_.emitters.size()));
-        return true;
-    }
-
-    isEffect_ = false;
-
-    // Handle .psb files — single emitter
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        QMessageBox::warning(this, "Error", QString("Could not open:\n%1").arg(path));
-        return false;
-    }
-
-    QByteArray raw = file.readAll();
-    originalData_.assign(raw.begin(), raw.end());
-
     try {
-        psb_ = lu::assets::psb_parse(
-            std::span<const uint8_t>(originalData_.data(), originalData_.size()));
-        loaded_ = true;
+        doc_ = Document::open(path);
     } catch (const std::exception& e) {
-        QMessageBox::warning(this, "Error", QString("Failed to parse PSB:\n%1").arg(e.what()));
+        QMessageBox::warning(this, "Error", QString("Could not open %1:\n%2").arg(QFileInfo(path).fileName(), e.what()));
         return false;
     }
-
-    currentPath_ = path;
     undoStack_->clear();
-    setWindowTitle(QString("PSB Editor - %1").arg(QFileInfo(path).fileName()));
-
-    glWidget_->loadEmitter(psb_);
-    glWidget_->frameAllEmitters();
+    loaded_ = true;
+    glWidget_->setEmbeddedTextures(doc_.textures);
+    setTitle();
+    updateActions();
+    preview(true);
     buildTree();
 
-    layoutDirty_ = false;
-    QString texInfo = psb_.textures.empty() ? "no textures" :
-        QString::fromStdString(psb_.textures[0]);
-    statusLabel_->setText(
-        QString("%1 tex | %2 keys | %3 bytes | %4")
-            .arg(psb_.num_assets)
-            .arg(psb_.anim_track.empty() ? 0 : psb_.anim_track[0].keys.size())
-            .arg(originalData_.size()).arg(texInfo));
-
+    if (doc_.isEffect()) {
+        int missing = 0, hidden = 0;
+        for (const auto& e : doc_.emitters) {
+            missing += e->missing;
+            hidden += e->hidden;
+        }
+        QString text = QString("Emitters: %1").arg(doc_.emitters.size());
+        if (missing) text += QString(" | %1 without a .psb").arg(missing);
+        if (hidden) text += QString(" | %1 hidden in the project").arg(hidden);
+        if (doc_.kind == Document::Kind::Package) text += QString(" | textures in the package: %1").arg(doc_.textures.size());
+        statusLabel_->setText(text);
+    } else {
+        const auto& psb = doc_.emitters[0]->psb;
+        statusLabel_->setText(
+            QString("%1 tex | %2 keys | %3 bytes | %4")
+                .arg(psb.num_assets)
+                .arg(psb.anim_track.empty() ? 0 : psb.anim_track[0].keys.size())
+                .arg(doc_.emitters[0]->original.size())
+                .arg(psb.textures.empty() ? "no textures" : QString::fromStdString(psb.textures[0])));
+    }
     return true;
+}
+
+void MainWindow::setTitle() {
+    QString title = "PSB Editor - " + QFileInfo(doc_.path).fileName();
+    if (doc_.isEffect()) title += QString(" (emitters: %1)").arg(doc_.emitters.size());
+    setWindowTitle(title);
+}
+
+void MainWindow::updateActions() {
+    exportAction_->setEnabled(loaded_ && doc_.isProject());
+    extractAction_->setEnabled(loaded_ && doc_.kind == Document::Kind::Package);
+    showHiddenAction_->setEnabled(loaded_ && doc_.isProject());
+}
+
+void MainWindow::preview(bool resetCamera) {
+    if (!loaded_) return;
+    if (!doc_.isEffect()) {
+        glWidget_->loadEmitter(doc_.emitters[0]->psb);
+        if (resetCamera) glWidget_->frameAllEmitters();
+        return;
+    }
+    std::vector<const lu::assets::PsbFile*> psbs;
+    for (const auto& e : doc_.emitters) psbs.push_back(e->missing || (e->hidden && !showHiddenAction_->isChecked()) ? nullptr : &e->psb);
+    glWidget_->loadEffect(doc_.effect, psbs, resetCamera);
+}
+
+int MainWindow::selectedEmitter() const {
+    if (!doc_.isEffect()) return 0;
+    QTreeWidgetItem* item = tree_->currentItem();
+    while (item && item->parent()) item = item->parent();
+    const int i = item ? tree_->indexOfTopLevelItem(item) : 0;
+    return i >= 0 && i < static_cast<int>(doc_.emitters.size()) ? i : 0;
 }
 
 void MainWindow::onFileOpen() {
     QSettings settings;
     QString lastDir = settings.value("psb_last_open_dir").toString();
     QString path = qt_common::FileBrowserDialog::getOpenFileName(this,
-        "Open PSB/Effect File", lastDir,
-        "Particle Files (*.psb *.txt);;PSB Files (*.psb);;Effect Files (*.txt);;All Files (*)");
+        "Open Particle File", lastDir,
+        "Particle Files (*.psb *.txt *.peb *.pkg);;PSB Files (*.psb);;Effect Files (*.txt);;"
+        "Particle Studio Projects (*.peb);;Particle Studio Packages (*.pkg);;All Files (*)");
     if (!path.isEmpty()) {
         settings.setValue("psb_last_open_dir", QFileInfo(path).absolutePath());
         openFile(path);
@@ -331,67 +336,75 @@ void MainWindow::onFileOpen() {
 }
 
 void MainWindow::onSave() {
-    if (!loaded_ || currentPath_.isEmpty()) {
-        onSaveAs();
-        return;
-    }
-    if (saveToFile(currentPath_)) {
-        statusBar()->showMessage(QString("Saved: %1").arg(currentPath_), 5000);
-    }
+    if (!loaded_) return;
+    if (saveToFile(doc_.path)) statusBar()->showMessage(QString("Saved: %1").arg(doc_.path), 5000);
 }
 
 void MainWindow::onSaveAs() {
     if (!loaded_) return;
-    QString filter = isEffect_ ? "Effect Files (*.txt);;All Files (*)"
-                                : "PSB Files (*.psb);;All Files (*)";
-    QString suffix = isEffect_ ? ".txt" : ".psb";
-    QString path = qt_common::FileBrowserDialog::getSaveFileName(this,
-        isEffect_ ? "Save Effect File" : "Save PSB File", currentPath_, filter);
-    if (!path.isEmpty()) {
-        if (!path.contains('.')) path += suffix;
-        if (saveToFile(path)) {
-            currentPath_ = path;
-            setWindowTitle(QString("PSB Editor - %1").arg(QFileInfo(path).fileName()));
-            statusBar()->showMessage(QString("Saved: %1").arg(path), 5000);
-        }
+    QString filter, suffix;
+    switch (doc_.kind) {
+        case Document::Kind::Psb: filter = "PSB Files (*.psb)"; suffix = ".psb"; break;
+        case Document::Kind::Effect: filter = "Effect Files (*.txt)"; suffix = ".txt"; break;
+        case Document::Kind::Project: filter = "Particle Studio Projects (*.peb)"; suffix = ".peb"; break;
+        case Document::Kind::Package: filter = "Particle Studio Packages (*.pkg)"; suffix = ".pkg"; break;
+    }
+    QString path = qt_common::FileBrowserDialog::getSaveFileName(this, "Save As", doc_.path, filter + ";;All Files (*)");
+    if (path.isEmpty()) return;
+    if (QFileInfo(path).suffix().isEmpty()) path += suffix;
+    if (saveToFile(path)) {
+        setTitle();
+        statusBar()->showMessage(QString("Saved: %1").arg(path), 5000);
     }
 }
 
 bool MainWindow::saveToFile(const QString& path) {
-    if (isEffect_) {
-        // Write the effect .txt
-        std::string text = lu::assets::effect_write(effect_);
-        QFile out(path);
-        if (!out.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            QMessageBox::warning(this, "Error", QString("Could not write:\n%1").arg(path));
-            return false;
-        }
-        out.write(text.c_str(), static_cast<qint64>(text.size()));
-        return true;
-    }
-
-    // Write PSB. An unedited file comes out byte for byte; edits that add or remove
-    // records lay the file out again in MediaFX's order.
-    std::vector<uint8_t> data;
     try {
-        if (lu::assets::psb_apply_texture_views(psb_)) layoutDirty_ = true;
-        if (layoutDirty_) {
-            lu::assets::psb_relayout(psb_);
-            layoutDirty_ = false;
-        }
-        data = lu::assets::psb_write(psb_);
+        doc_.save(path);
+        return true;
     } catch (const std::exception& e) {
-        QMessageBox::warning(this, "Error", QString("Could not build PSB:\n%1").arg(e.what()));
+        QMessageBox::warning(this, "Not Saved", e.what());
         return false;
     }
-    QFile out(path);
-    if (!out.open(QIODevice::WriteOnly)) {
-        QMessageBox::warning(this, "Error", QString("Could not write:\n%1").arg(path));
-        return false;
+}
+
+// Pick a folder and ask before replacing files in it. Empty when cancelled.
+static QString chooseFolder(QWidget* parent, const QString& title, const QString& start, const QStringList& files) {
+    const QString folder = QFileDialog::getExistingDirectory(parent, title, start, QFileDialog::DontUseNativeDialog);
+    if (folder.isEmpty()) return {};
+    QStringList there;
+    for (const auto& f : files)
+        if (QFileInfo::exists(QDir(folder).filePath(f))) there << f;
+    if (there.isEmpty()) return folder;
+    const QString list = there.mid(0, 10).join("\n") + (there.size() > 10 ? QString("\n... and %1 more").arg(there.size() - 10) : QString());
+    return QMessageBox::question(parent, "Replace Files?", "These files are already there:\n\n" + list + "\n\nReplace them?") ==
+                   QMessageBox::Yes ? folder : QString();
+}
+
+void MainWindow::onExportGameFiles() {
+    if (!loaded_ || !doc_.isProject()) return;
+    try {
+        const QString folder = chooseFolder(this, "Export Game Files", QFileInfo(doc_.path).absolutePath(), doc_.exportGameFiles({}, false));
+        if (folder.isEmpty()) return;
+        const auto files = doc_.exportGameFiles(folder);
+        QMessageBox::information(this, "Export Game Files",
+            QString("Wrote %1 files to:\n%2\n\nA project does not hold the effect settings FACING, LOOP, TRAIL, DIST and so on. "
+                    "They are at the game's defaults; add them to the .txt where the effect needs them.").arg(files.size()).arg(folder));
+    } catch (const std::exception& e) {
+        QMessageBox::warning(this, "Not Exported", e.what());
     }
-    out.write(reinterpret_cast<const char*>(data.data()),
-              static_cast<qint64>(data.size()));
-    return true;
+}
+
+void MainWindow::onExtractPackage() {
+    if (!loaded_ || doc_.kind != Document::Kind::Package) return;
+    try {
+        const QString folder = chooseFolder(this, "Extract Package", QFileInfo(doc_.path).absolutePath(), doc_.extractPackage({}, false));
+        if (folder.isEmpty()) return;
+        const auto files = doc_.extractPackage(folder);
+        QMessageBox::information(this, "Extract Package", QString("Wrote %1 files to:\n%2").arg(files.size()).arg(folder));
+    } catch (const std::exception& e) {
+        QMessageBox::warning(this, "Not Extracted", e.what());
+    }
 }
 
 void MainWindow::onSetClientRoot() {
@@ -413,98 +426,79 @@ void MainWindow::onEditTextures() {
     QSettings settings;
     QString root = settings.value("psb_client_root").toString();
 
-    if (isEffect_ && glWidget_->emitterCount() > 1) {
-        // Effect mode: let user pick which emitter to edit
+    int index = 0;
+    if (doc_.emitters.size() > 1) {
+        // Let the user pick which emitter to edit
         QStringList items;
-        for (int i = 0; i < glWidget_->emitterCount(); ++i) {
-            auto& ep = glWidget_->emitterPsb(i);
-            QString label = QString("Emitter %1").arg(i);
-            if (i < static_cast<int>(effect_.emitters.size()))
-                label += QString(" (%1)").arg(QString::fromStdString(effect_.emitters[i].name));
-            if (!ep.textures.empty())
-                label += QString(" - %1 tex").arg(ep.textures.size());
-            items << label;
-        }
-
+        for (size_t i = 0; i < doc_.emitters.size(); ++i)
+            items << QString("Emitter %1 (%2) - %3 tex").arg(i)
+                         .arg(QString::fromStdString(doc_.effect.emitters[i].name)).arg(doc_.emitters[i]->psb.textures.size());
         bool ok;
-        QString chosen = QInputDialog::getItem(this, "Edit Textures",
-            "Select emitter:", items, 0, false, &ok);
-        if (!ok) return;
-        int emIdx = items.indexOf(chosen);
-        if (emIdx < 0) return;
-
-        auto& targetPsb = glWidget_->emitterPsb(emIdx);
-        auto oldTex = targetPsb.textures;
-        auto oldUVs = targetPsb.texture_uv_rects;
-        auto oldNum = targetPsb.num_assets;
-
-        TextureEditorDialog dlg(targetPsb, root, this);
-        dlg.exec();
-
-        if (dlg.wasModified()) {
-            glWidget_->reloadEmitterTexture(emIdx);
-            statusBar()->showMessage(
-                QString("Textures updated for emitter %1").arg(emIdx), 5000);
-        }
-    } else {
-        // Single PSB mode or single-emitter effect
-        auto oldTex = psb_.textures;
-        auto oldUVs = psb_.texture_uv_rects;
-        auto oldNum = psb_.num_assets;
-
-        TextureEditorDialog dlg(psb_, root, this);
-        dlg.exec();
-
-        if (dlg.wasModified()) {
-            undoStack_->push(new EditTexturesCommand(
-                this, oldTex, oldUVs, oldNum,
-                psb_.textures, psb_.texture_uv_rects, psb_.num_assets));
-        }
+        const QString chosen = QInputDialog::getItem(this, "Edit Textures", "Select emitter:", items, selectedEmitter(), false, &ok);
+        index = static_cast<int>(items.indexOf(chosen));
+        if (!ok || index < 0) return;
     }
+    if (doc_.emitters.empty() || doc_.emitters[index]->missing) return;
+
+    auto emitter = doc_.emitters[index];
+    const auto before = EditTexturesCommand::state(emitter->psb);
+    TextureEditorDialog dlg(emitter->psb, root, doc_.textures, this);
+    dlg.exec();
+    if (dlg.wasModified())
+        undoStack_->push(new EditTexturesCommand(this, emitter, before, EditTexturesCommand::state(emitter->psb)));
 }
 
+// Adding or removing keys and emitters moves the values that undo steps point at, so these
+// clear the undo history.
 void MainWindow::onAddKeyframe() {
-    if (!loaded_) return;
+    if (!loaded_ || doc_.emitters.empty()) return;
+    auto& doc = *doc_.emitters[selectedEmitter()];
+    if (doc.missing) return;
+    auto& psb = doc.psb;
+    undoStack_->clear();
 
     // A key is a frame number plus a whole emitter info: snapshot the current emitter.
-    if (psb_.anim_track.empty()) {
+    if (psb.anim_track.empty()) {
         lu::assets::PsbAnimTrack tr;
         tr.flags = 0;  // stepped; set bits under Animation Track to interpolate fields
-        psb_.anim_track.push_back(std::move(tr));
+        psb.anim_track.push_back(std::move(tr));
     }
-    auto& tr = psb_.anim_track[0];
+    auto& tr = psb.anim_track[0];
     lu::assets::PsbAnimKey key;
-    key.info = static_cast<const lu::assets::PsbEmitterInfo&>(psb_);
+    key.info = static_cast<const lu::assets::PsbEmitterInfo&>(psb);
     key.info.anim_track.clear();    // keys do not nest further
     key.info.custom_data.clear();   // LU's keys carry no custom data
     key.frame = tr.keys.empty() ? 0 : tr.keys.back().frame + static_cast<uint32_t>(tr.fps > 0 ? tr.fps : 60);
     tr.keys.push_back(std::move(key));
-    layoutDirty_ = true;
+    doc.layoutDirty = true;
 
-    glWidget_->loadEmitter(psb_);
+    const QString done = QString("Added key %1 at frame %2").arg(tr.keys.size() - 1).arg(tr.keys.back().frame);
+    preview(false);
     buildTree();
-    statusBar()->showMessage(
-        QString("Added key %1 at frame %2").arg(tr.keys.size() - 1).arg(tr.keys.back().frame), 5000);
+    statusBar()->showMessage(done, 5000);
 }
 
 void MainWindow::onRemoveKeyframe() {
-    if (!loaded_ || psb_.anim_track.empty()) return;
+    if (!loaded_ || doc_.emitters.empty()) return;
+    auto& doc = *doc_.emitters[selectedEmitter()];
+    if (doc.psb.anim_track.empty()) return;
+    undoStack_->clear();
 
-    auto& keys = psb_.anim_track[0].keys;
+    auto& keys = doc.psb.anim_track[0].keys;
     if (!keys.empty()) keys.pop_back();
-    size_t left = keys.size();
-    if (left == 0) psb_.anim_track.clear();
-    layoutDirty_ = true;
+    const size_t left = keys.size();
+    if (left == 0) doc.psb.anim_track.clear();
+    doc.layoutDirty = true;
 
-    glWidget_->loadEmitter(psb_);
+    preview(false);
     buildTree();
     statusBar()->showMessage(QString("Removed key. %1 remaining").arg(left), 5000);
 }
 
 void MainWindow::onAddEmitter() {
-    if (!loaded_ || !isEffect_) {
+    if (!loaded_ || doc_.kind != Document::Kind::Effect) {
         QMessageBox::information(this, "Not an Effect",
-            "Load an effect .txt file first to add emitters.");
+            "Emitters can only be added to an effect .txt file.");
         return;
     }
 
@@ -513,26 +507,30 @@ void MainWindow::onAddEmitter() {
                                           QLineEdit::Normal, "", &ok);
     if (!ok || name.isEmpty()) return;
 
-    lu::assets::EffectEmitter ee;
+    undoStack_->clear();
+    lu::assets::EffectEmitter ee;  // starts with an identity transform
     ee.name = name.toStdString();
-    // Identity transform
-    float id[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-    std::memcpy(ee.transform, id, sizeof(id));
-
-    effect_.emitters.push_back(std::move(ee));
-    glWidget_->loadEffect(effect_, effectDir_);
+    doc_.emitters.push_back(doc_.loadEffectEmitter(ee.name));
+    doc_.effect.emitters.push_back(std::move(ee));
+    preview(false);
+    setTitle();
     buildTree();
-    statusBar()->showMessage(QString("Added emitter: %1").arg(name), 5000);
+    statusBar()->showMessage(doc_.emitters.back()->missing
+        ? QString("Added emitter %1, but there is no such .psb next to the effect").arg(name)
+        : QString("Added emitter: %1").arg(name), 5000);
 }
 
 void MainWindow::onRemoveEmitter() {
-    if (!loaded_ || !isEffect_ || effect_.emitters.empty()) return;
+    if (!loaded_ || doc_.kind != Document::Kind::Effect || doc_.effect.emitters.empty()) return;
 
-    effect_.emitters.pop_back();
-    glWidget_->loadEffect(effect_, effectDir_);
+    undoStack_->clear();
+    doc_.effect.emitters.pop_back();
+    doc_.emitters.pop_back();
+    preview(false);
+    setTitle();
     buildTree();
     statusBar()->showMessage(
-        QString("Removed emitter. %1 remaining").arg(effect_.emitters.size()), 5000);
+        QString("Removed emitter. %1 remaining").arg(doc_.effect.emitters.size()), 5000);
 }
 
 void MainWindow::onTogglePlay() {
@@ -543,17 +541,12 @@ void MainWindow::onTogglePlay() {
 
 void MainWindow::onRestart() {
     if (!loaded_) return;
-    if (isEffect_) {
-        glWidget_->loadEffect(effect_, effectDir_, /*resetCamera=*/false);
-    } else {
-        glWidget_->loadEmitter(psb_);
-    }
+    preview(false);
     statusBar()->showMessage("Restarted", 2000);
 }
 
 void MainWindow::applyChanges() {
-    if (!loaded_) return;
-    glWidget_->loadEmitter(psb_);
+    preview(false);
 }
 
 // ── Tree item editing ────────────────────────────────────────────────────────
@@ -570,7 +563,7 @@ void MainWindow::onTreeItemChanged(QTreeWidgetItem* item, int column) {
         text = text.left(text.size() - binding.unit.size()).trimmed();
 
     bool ok = false;
-    float newVal = 0;
+    double newVal = 0;
 
     switch (binding.type) {
         case FieldBinding::Float:
@@ -581,24 +574,24 @@ void MainWindow::onTreeItemChanged(QTreeWidgetItem* item, int column) {
             newVal = text.toFloat(&ok);
             break;
         case FieldBinding::Uint:
-            newVal = static_cast<float>(text.toUInt(&ok));
+            newVal = static_cast<double>(text.toUInt(&ok));
             break;
         case FieldBinding::Int:
-            newVal = static_cast<float>(text.toInt(&ok));
+            newVal = static_cast<double>(text.toInt(&ok));
             break;
         case FieldBinding::Hex:
             if (text.startsWith("0x", Qt::CaseInsensitive)) text = text.mid(2);
-            newVal = static_cast<float>(text.toUInt(&ok, 16));
-            if (!ok) newVal = static_cast<float>(text.toUInt(&ok));
+            newVal = static_cast<double>(text.toUInt(&ok, 16));
+            if (!ok) newVal = static_cast<double>(text.toUInt(&ok));
             break;
     }
     if (!ok) return;
 
-    float oldVal;
+    double oldVal;
     if (binding.type == FieldBinding::Uint || binding.type == FieldBinding::Hex)
-        oldVal = static_cast<float>(*static_cast<uint32_t*>(binding.ptr));
+        oldVal = *static_cast<uint32_t*>(binding.ptr);
     else if (binding.type == FieldBinding::Int)
-        oldVal = static_cast<float>(*static_cast<int32_t*>(binding.ptr));
+        oldVal = *static_cast<int32_t*>(binding.ptr);
     else
         oldVal = *static_cast<float*>(binding.ptr);
 
@@ -609,7 +602,10 @@ void MainWindow::onTreeItemChanged(QTreeWidgetItem* item, int column) {
 
 void MainWindow::refreshTreeItem(QTreeWidgetItem* item) {
     auto it = bindings_.find(item);
-    if (it == bindings_.end()) return;
+    if (it == bindings_.end()) {  // the tree was rebuilt since the edit
+        buildTree();
+        return;
+    }
 
     const auto& binding = it->second;
     buildingTree_ = true; // suppress itemChanged signal
@@ -643,32 +639,23 @@ void MainWindow::refreshTreeItem(QTreeWidgetItem* item) {
 
 EditFieldCommand::EditFieldCommand(MainWindow* window, QTreeWidgetItem* item,
                                      MainWindow::FieldBinding binding,
-                                     float oldVal, float newVal)
+                                     double oldVal, double newVal)
     : QUndoCommand(QString("Edit %1").arg(item->text(0)))
     , window_(window), item_(item), binding_(binding)
     , oldVal_(oldVal), newVal_(newVal)
 {}
 
-void EditFieldCommand::undo() {
-    if (binding_.type == MainWindow::FieldBinding::Uint ||
-        binding_.type == MainWindow::FieldBinding::Hex)
-        *static_cast<uint32_t*>(binding_.ptr) = static_cast<uint32_t>(oldVal_);
-    else if (binding_.type == MainWindow::FieldBinding::Int)
-        *static_cast<int32_t*>(binding_.ptr) = static_cast<int32_t>(oldVal_);
-    else
-        *static_cast<float*>(binding_.ptr) = oldVal_;
-    window_->refreshTreeItem(item_);
-    window_->applyChanges();
-}
+void EditFieldCommand::undo() { set(oldVal_); }
+void EditFieldCommand::redo() { set(newVal_); }
 
-void EditFieldCommand::redo() {
+void EditFieldCommand::set(double value) {
     if (binding_.type == MainWindow::FieldBinding::Uint ||
         binding_.type == MainWindow::FieldBinding::Hex)
-        *static_cast<uint32_t*>(binding_.ptr) = static_cast<uint32_t>(newVal_);
+        *static_cast<uint32_t*>(binding_.ptr) = static_cast<uint32_t>(value);
     else if (binding_.type == MainWindow::FieldBinding::Int)
-        *static_cast<int32_t*>(binding_.ptr) = static_cast<int32_t>(newVal_);
+        *static_cast<int32_t*>(binding_.ptr) = static_cast<int32_t>(value);
     else
-        *static_cast<float*>(binding_.ptr) = newVal_;
+        *static_cast<float*>(binding_.ptr) = static_cast<float>(value);
     window_->refreshTreeItem(item_);
     window_->applyChanges();
 }
@@ -808,13 +795,16 @@ void MainWindow::buildTree() {
     colorItems_.clear();
     if (!loaded_) { buildingTree_ = false; return; }
 
-    if (isEffect_ && !effect_.emitters.empty()) {
+    if (doc_.isEffect()) {
         // Effect mode: each emitter gets its own subtree
 
-        for (size_t i = 0; i < effect_.emitters.size(); ++i) {
-            auto& ee = effect_.emitters[i];
+        for (size_t i = 0; i < doc_.effect.emitters.size(); ++i) {
+            auto& ee = doc_.effect.emitters[i];
+            auto& emitter = *doc_.emitters[i];
             auto* emRoot = new QTreeWidgetItem(tree_);
             emRoot->setText(0, QString("Emitter %1: %2").arg(i).arg(QString::fromStdString(ee.name)));
+            if (emitter.missing) emRoot->setText(1, "no .psb with this name");
+            else if (emitter.hidden) emRoot->setText(1, "hidden in the project");
             emRoot->setExpanded(true);
 
             // Effect properties for this emitter
@@ -824,6 +814,7 @@ void MainWindow::buildTree() {
             addFloat(props, "Position X", ee.transform[12]);
             addFloat(props, "Position Y", ee.transform[13]);
             addFloat(props, "Position Z", ee.transform[14]);
+            if (!doc_.isProject()) {
             if (ee.time > 0)
                 addReadonly(props, "Trail Detach Age (TIME)", QString::number(static_cast<double>(ee.time), 'f', 3) + " s");
             addFloat(props, "Max Distance (DIST)", ee.dist);
@@ -849,15 +840,14 @@ void MainWindow::buildTree() {
             }
             if (!ee.loaded)
                 addReadonly(props, "Loaded", "No — the line does not start with \"EMITTERNAME: \"");
+            }  // a project has none of these settings
 
             // PSB particle data for this emitter
-            if (i < static_cast<size_t>(glWidget_->emitterCount())) {
-                buildPsbTree(emRoot, glWidget_->emitterPsb(static_cast<int>(i)));
-            }
+            if (!emitter.missing) buildPsbTree(emRoot, emitter.psb);
         }
     } else {
         // Single PSB mode
-        buildPsbTree(nullptr, psb_);
+        buildPsbTree(nullptr, doc_.emitters[0]->psb);
     }
 
     tree_->expandToDepth(1);
@@ -1100,37 +1090,26 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
 
 // ── EditTexturesCommand ──────────────────────────────────────────────────────
 
-EditTexturesCommand::EditTexturesCommand(
-    MainWindow* window,
-    std::vector<std::string> oldTextures,
-    std::vector<lu::assets::PsbFile::UVRect> oldUVs,
-    int32_t oldNumTex,
-    std::vector<std::string> newTextures,
-    std::vector<lu::assets::PsbFile::UVRect> newUVs,
-    int32_t newNumTex)
+EditTexturesCommand::State EditTexturesCommand::state(const lu::assets::PsbFile& psb) {
+    return {psb.textures, psb.texture_uv_rects, psb.assets};
+}
+
+EditTexturesCommand::EditTexturesCommand(MainWindow* window, std::shared_ptr<EmitterDoc> emitter, State before, State after)
     : QUndoCommand("Edit Textures")
-    , window_(window)
-    , oldTex_(std::move(oldTextures)), newTex_(std::move(newTextures))
-    , oldUVs_(std::move(oldUVs)), newUVs_(std::move(newUVs))
-    , oldNum_(oldNumTex), newNum_(newNumTex)
+    , window_(window), emitter_(std::move(emitter)), before_(std::move(before)), after_(std::move(after))
 {}
 
-void EditTexturesCommand::undo() {
-    apply(oldTex_, oldUVs_, oldNum_);
-}
+void EditTexturesCommand::undo() { apply(before_); }
+void EditTexturesCommand::redo() { apply(after_); }
 
-void EditTexturesCommand::redo() {
-    apply(newTex_, newUVs_, newNum_);
-}
-
-void EditTexturesCommand::apply(
-    const std::vector<std::string>& tex,
-    const std::vector<lu::assets::PsbFile::UVRect>& uvs,
-    int32_t num) {
-    window_->psb_.textures = tex;
-    window_->psb_.texture_uv_rects = uvs;
-    window_->psb_.num_assets = num;
-    window_->glWidget_->loadEmitter(window_->psb_);
+void EditTexturesCommand::apply(const State& s) {
+    auto& psb = emitter_->psb;
+    psb.textures = s.textures;
+    psb.texture_uv_rects = s.uvs;
+    psb.assets = s.assets;
+    psb.num_assets = static_cast<int32_t>(s.uvs.size());  // one per asset; `assets` follows on saving
+    emitter_->texturesDirty = true;
+    window_->preview(false);
     window_->buildTree();
 }
 

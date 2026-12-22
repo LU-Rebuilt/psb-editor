@@ -1,5 +1,7 @@
 #pragma once
 
+#include "document.h"
+
 #include "forkparticle/psb/psb_reader.h"
 #include "forkparticle/psb/psb_simulator.h"
 #include "forkparticle/effect/effect_reader.h"
@@ -25,7 +27,6 @@ using Particle = lu::assets::PsbParticle;
 // One emitter instance with its own PSB, particles, and texture
 struct EmitterInstance {
     lu::assets::PsbFile psb;
-    std::vector<uint8_t> originalData;
     float transform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};  // TRANSFORM
     std::string name;           // EMITTERNAME, by which child emitters are found
     bool disabled = false;      // the client does not load this emitter's .psb
@@ -43,7 +44,7 @@ struct EmitterInstance {
     float dist = 0.0f;          // DIST: max render distance
     float dmin = 0.0f;          // DMIN: min render distance
 
-    GLuint textureId = 0;
+    GLuint textureId = 0;       // owned by ParticleGLWidget::textures_
     bool hasTexture = false;
 };
 
@@ -55,9 +56,13 @@ public:
     // Load a single emitter (PSB file)
     void loadEmitter(const lu::assets::PsbFile& psb);
 
-    // Load a full effect (.txt + all PSBs). Set resetCamera=false on restart.
-    void loadEffect(const lu::assets::EffectFile& effect, const QString& effectDir,
-                     bool resetCamera = true);
+    // Load an effect. psbs line up with its emitters; a null one is not played. Set
+    // resetCamera=false on restart.
+    void loadEffect(const lu::assets::EffectFile& effect,
+                    const std::vector<const lu::assets::PsbFile*>& psbs, bool resetCamera = true);
+
+    // Textures that come with the open file; they go before the client's.
+    void setEmbeddedTextures(const EmbeddedTextures& textures) { embedded_ = textures; }
 
     void setClientRoot(const QString& root);
     void setPlaying(bool playing);
@@ -76,23 +81,6 @@ public:
     // Frame all emitters in view (auto-zoom/pan to fit)
     void frameAllEmitters();
 
-    // Access the primary emitter (first one / single PSB mode)
-    lu::assets::PsbFile& primaryPsb() { return emitters_.empty() ? dummyPsb_ : emitters_[0].psb; }
-    int emitterCount() const { return static_cast<int>(emitters_.size()); }
-
-    // Access a specific emitter's PSB by index
-    lu::assets::PsbFile& emitterPsb(int index) {
-        if (index >= 0 && index < static_cast<int>(emitters_.size()))
-            return emitters_[index].psb;
-        return dummyPsb_;
-    }
-
-    // Reload a specific emitter's texture after texture edits
-    void reloadEmitterTexture(int index) {
-        if (index >= 0 && index < static_cast<int>(emitters_.size()))
-            loadTextureForEmitter(emitters_[index]);
-    }
-
 protected:
     void initializeGL() override;
     void resizeGL(int w, int h) override;
@@ -110,7 +98,6 @@ private:
     lu::assets::PsbCamera camera() const;
 
     std::vector<EmitterInstance> emitters_;
-    lu::assets::PsbFile dummyPsb_; // fallback for empty state
 
     bool loaded_ = false;
     bool playing_ = false;
@@ -145,8 +132,11 @@ private:
     bool showGrid_ = true;
     bool emitterMotion_ = false;
 
-    // Textures
+    // Textures, by name: emitters often share one
+    std::map<QString, GLuint> textures_;
+    EmbeddedTextures embedded_;
     QString clientRoot_;
+    void clearTextures();
 };
 
 } // namespace psb_editor

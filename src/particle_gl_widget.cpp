@@ -24,12 +24,20 @@ ParticleGLWidget::ParticleGLWidget(QWidget* parent)
     connect(&tickTimer_, &QTimer::timeout, this, &ParticleGLWidget::tick);
 }
 
-void ParticleGLWidget::clearEmitters() {
+void ParticleGLWidget::clearTextures() {
     makeCurrent();
-    for (auto& em : emitters_) {
-        if (em.hasTexture) glDeleteTextures(1, &em.textureId);
-    }
+    for (auto& [name, id] : textures_)
+        if (id) glDeleteTextures(1, &id);
     doneCurrent();
+    textures_.clear();
+    for (auto& em : emitters_) {
+        em.textureId = 0;
+        em.hasTexture = false;
+    }
+}
+
+void ParticleGLWidget::clearEmitters() {
+    clearTextures();
     sim_ = {};  // points into emitters_
     left_.clear();
     emitters_.clear();
@@ -57,28 +65,18 @@ void ParticleGLWidget::loadEmitter(const lu::assets::PsbFile& psb) {
 }
 
 void ParticleGLWidget::loadEffect(const lu::assets::EffectFile& effect,
-                                    const QString& effectDir,
-                                    bool resetCamera) {
+                                  const std::vector<const lu::assets::PsbFile*>& psbs,
+                                  bool resetCamera) {
     clearEmitters();
-    for (const auto& ee : effect.emitters) {
-        QString psbPath = effectDir + "/" + QString::fromStdString(ee.name) + ".psb";
-        // The client's files are lower case; the names in an effect often are not.
-        if (!QFileInfo::exists(psbPath))
-            psbPath = effectDir + "/" + QString::fromStdString(ee.name).toLower() + ".psb";
-        QFile f(psbPath);
-        if (!f.open(QIODevice::ReadOnly)) continue;
-        QByteArray raw = f.readAll();
-        std::vector<uint8_t> data(raw.begin(), raw.end());
+    for (size_t i = 0; i < effect.emitters.size(); ++i) {
+        const auto& ee = effect.emitters[i];
+        if (i >= psbs.size() || !psbs[i]) continue;
         EmitterInstance em;
-        try {
-            em.psb = lu::assets::psb_parse({data.data(), data.size()});
-            em.originalData = std::move(data);
-        } catch (...) { continue; }
+        em.psb = *psbs[i];
         std::memcpy(em.transform, ee.transform, sizeof(ee.transform));
         em.name = ee.name;
         em.time = ee.time;
-        // The client loads a .psb only for a line starting "EMITTERNAME: ". Kept here
-        // (so the tree's indices line up) but never emits.
+        // The client loads a .psb only for a line starting "EMITTERNAME: ".
         em.disabled = !ee.loaded;
         em.facing = ee.facing;
         em.trail = ee.trail;
@@ -92,8 +90,8 @@ void ParticleGLWidget::loadEffect(const lu::assets::EffectFile& effect,
         em.dmin = ee.dmin;
         emitters_.push_back(std::move(em));
     }
-    if (emitters_.empty()) return;
-    loaded_ = true;
+    loaded_ = !emitters_.empty();
+    if (!loaded_) { update(); return; }
     totalTime_ = 0.0f;
     clock_ = {};
     isEffect_ = true;
@@ -112,6 +110,7 @@ void ParticleGLWidget::loadEffect(const lu::assets::EffectFile& effect,
 void ParticleGLWidget::setClientRoot(const QString& root) {
     clientRoot_ = root;
     if (loaded_) {
+        clearTextures();
         makeCurrent();
         for (auto& em : emitters_) loadTextureForEmitter(em);
         doneCurrent();
@@ -127,10 +126,37 @@ void ParticleGLWidget::setPlaying(bool playing) {
 // ── Texture loading (unchanged logic) ────────────────────────────────────────
 
 void ParticleGLWidget::loadTextureForEmitter(EmitterInstance& em) {
-    if (em.hasTexture) { glDeleteTextures(1, &em.textureId); em.textureId = 0; em.hasTexture = false; }
-    if (clientRoot_.isEmpty() || em.psb.textures.empty()) return;
+    em.textureId = 0;
+    em.hasTexture = false;
+    if (em.psb.textures.empty()) return;
 
     QString texName = QString::fromStdString(em.psb.textures[0]);
+    if (auto known = textures_.find(texName); known != textures_.end()) {
+        em.textureId = known->second;
+        em.hasTexture = em.textureId != 0;
+        return;
+    }
+    const QString key = texName;
+    struct Remember {  // whatever comes of it, also "not found"
+        std::map<QString, GLuint>& all;
+        const QString& key;
+        EmitterInstance& em;
+        ~Remember() { all[key] = em.hasTexture ? em.textureId : 0; }
+    } remember{textures_, key, em};
+
+    if (const QImage own = embeddedTexture(embedded_, texName); !own.isNull()) {
+        glGenTextures(1, &em.textureId);
+        glBindTexture(GL_TEXTURE_2D, em.textureId);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, own.width(), own.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE, own.constBits());
+        glBindTexture(GL_TEXTURE_2D, 0);
+        em.hasTexture = true;
+        return;
+    }
+    if (clientRoot_.isEmpty()) return;
     texName.replace('\\', '/');
     QString baseName = QFileInfo(texName).completeBaseName();
     QStringList candidates = { texName };
@@ -182,6 +208,7 @@ void ParticleGLWidget::loadTextureForEmitter(EmitterInstance& em) {
                 em.hasTexture = true;
             }
             glBindTexture(GL_TEXTURE_2D, 0);
+            if (!em.hasTexture) glDeleteTextures(1, &em.textureId);
         } catch (...) {}
         if (em.hasTexture) break;
     }

@@ -1,8 +1,11 @@
 #pragma once
 
+#include "document.h"
+
 #include "forkparticle/psb/psb_reader.h"
 #include "particle_gl_widget.h"
 
+#include <QAction>
 #include <QMainWindow>
 #include <QLabel>
 #include <QTreeWidget>
@@ -39,6 +42,8 @@ private slots:
     void onRemoveKeyframe();
     void onAddEmitter();
     void onRemoveEmitter();
+    void onExportGameFiles();
+    void onExtractPackage();
 
 private:
     void buildTree();
@@ -52,6 +57,10 @@ private:
     bool saveToFile(const QString& path);
     void applyChanges();
     void refreshTreeItem(QTreeWidgetItem* item);
+    void preview(bool resetCamera);      // play the document as it is now
+    void setTitle();
+    void updateActions();
+    int selectedEmitter() const;         // the one the tree's selection belongs to
 
     ParticleGLWidget* glWidget_ = nullptr;
     QTreeWidget* tree_ = nullptr;
@@ -60,13 +69,10 @@ private:
     QLabel* emitLabel_ = nullptr;
     QUndoStack* undoStack_ = nullptr;
 
-    lu::assets::PsbFile psb_;
-    std::vector<uint8_t> originalData_;
-    bool layoutDirty_ = false;       // keys added/removed: offsets need psb_relayout on save
-    lu::assets::EffectFile effect_;
-    QString effectDir_;
-    bool isEffect_ = false;          // true when loaded from .txt
-    QString currentPath_;
+    Document doc_;
+    QAction* exportAction_ = nullptr;
+    QAction* extractAction_ = nullptr;
+    QAction* showHiddenAction_ = nullptr;
     bool loaded_ = false;
     bool buildingTree_ = false;
 
@@ -89,7 +95,7 @@ class EditFieldCommand : public QUndoCommand {
 public:
     EditFieldCommand(MainWindow* window, QTreeWidgetItem* item,
                      MainWindow::FieldBinding binding,
-                     float oldVal, float newVal);
+                     double oldVal, double newVal);
 
     void undo() override;
     void redo() override;
@@ -100,31 +106,30 @@ private:
     MainWindow* window_;
     QTreeWidgetItem* item_;
     MainWindow::FieldBinding binding_;
-    float oldVal_;
-    float newVal_;
+    void set(double value);
+    double oldVal_;  // double: a float cannot hold every 32-bit flag value
+    double newVal_;
 };
 
 // Undo command for texture editor changes (add/remove/UV/path changes)
 class EditTexturesCommand : public QUndoCommand {
 public:
-    EditTexturesCommand(MainWindow* window,
-                         std::vector<std::string> oldTextures,
-                         std::vector<lu::assets::PsbFile::UVRect> oldUVs,
-                         int32_t oldNumTex,
-                         std::vector<std::string> newTextures,
-                         std::vector<lu::assets::PsbFile::UVRect> newUVs,
-                         int32_t newNumTex);
+    struct State {
+        std::vector<std::string> textures;
+        std::vector<lu::assets::PsbFile::UVRect> uvs;
+        std::vector<lu::assets::PsbAsset> assets;
+    };
+    static State state(const lu::assets::PsbFile& psb);
+
+    EditTexturesCommand(MainWindow* window, std::shared_ptr<EmitterDoc> emitter, State before, State after);
     void undo() override;
     void redo() override;
 
 private:
-    void apply(const std::vector<std::string>& tex,
-               const std::vector<lu::assets::PsbFile::UVRect>& uvs,
-               int32_t num);
+    void apply(const State& s);
     MainWindow* window_;
-    std::vector<std::string> oldTex_, newTex_;
-    std::vector<lu::assets::PsbFile::UVRect> oldUVs_, newUVs_;
-    int32_t oldNum_, newNum_;
+    std::shared_ptr<EmitterDoc> emitter_;
+    State before_, after_;
 };
 
 } // namespace psb_editor

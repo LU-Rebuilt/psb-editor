@@ -7,10 +7,23 @@ Part of the [LU-Rebuilt](https://github.com/LU-Rebuilt) project.
 ## Usage
 
 ```
-psb_editor [file.psb|file.txt]
+psb_editor [file.psb|file.txt|file.peb|file.pkg]
 ```
 
-Supports both single PSB emitter files and multi-emitter effect .txt files.
+| File | What it is |
+|------|------------|
+| `.psb` | One emitter, as the game loads it |
+| `.txt` | An effect: several emitters with their places and settings |
+| `.peb` | A Particle Studio project: what the artists worked on |
+| `.pkg` | A project packed with its textures and models |
+
+All four can be edited and saved. An unedited file comes out byte for byte. Saving an effect also saves the `.psb` files that were changed; saving it in another folder writes all of them there. Projects of version 114 can only be read.
+
+**Projects and packages:**
+- *File > Export Game Files* writes the `.txt` and `.psb` files the game needs. Emitters hidden in the project are left out. A project does not hold FACING, LOOP, TRAIL, DIST and the other effect settings, so the `.txt` starts with the game's defaults.
+- *File > Extract Package* writes the project, models and textures of a `.pkg` as separate files.
+- *Playback > Show Hidden Emitters* also plays the emitters that are switched off.
+- The preview uses a package's own textures. It does not show the `.x` models.
 
 ### Features
 

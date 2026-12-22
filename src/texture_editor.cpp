@@ -324,8 +324,9 @@ void AtlasWidget::mouseReleaseEvent(QMouseEvent*) {
 
 TextureEditorDialog::TextureEditorDialog(lu::assets::PsbFile& psb,
                                            const QString& clientRoot,
+                                           const EmbeddedTextures& embedded,
                                            QWidget* parent)
-    : QDialog(parent), psb_(psb), clientRoot_(clientRoot)
+    : QDialog(parent), psb_(psb), clientRoot_(clientRoot), embedded_(embedded)
 {
     setWindowTitle("Texture Editor");
     resize(800, 600);
@@ -398,6 +399,11 @@ void TextureEditorDialog::refreshList() {
 
 void TextureEditorDialog::loadAtlasImage() {
     if (psb_.textures.empty()) return;
+    if (const QImage own = embeddedTexture(embedded_, QString::fromStdString(psb_.textures[0])); !own.isNull()) {
+        atlas_->setImage(own);
+        infoLabel_->setText(QString("%1x%2, from this package").arg(own.width()).arg(own.height()));
+        return;
+    }
 
     QString texName = QString::fromStdString(psb_.textures[0]);
     texName.replace('\\', '/');

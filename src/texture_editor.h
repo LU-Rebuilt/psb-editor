@@ -2,6 +2,8 @@
 // texture_editor.h — Visual UV rect editor for PSB texture atlas entries.
 // Shows the texture atlas image with draggable UV rectangles.
 
+#include "document.h"
+
 #include "forkparticle/psb/psb_reader.h"
 
 #include <QDialog>
@@ -61,6 +63,7 @@ class TextureEditorDialog : public QDialog {
 public:
     TextureEditorDialog(lu::assets::PsbFile& psb,
                          const QString& clientRoot,
+                         const EmbeddedTextures& embedded,
                          QWidget* parent = nullptr);
 
     // Returns true if textures were modified.
@@ -79,6 +82,7 @@ private:
 
     lu::assets::PsbFile& psb_;
     QString clientRoot_;
+    EmbeddedTextures embedded_;
     bool modified_ = false;
 
     QListWidget* list_ = nullptr;
