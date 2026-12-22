@@ -21,12 +21,12 @@ Supports both single PSB emitter files and multi-emitter effect .txt files.
 - Drag, point forces and gravity; spin; size and color phases; flipbook textures
 - Burst and pre-start are ignored, as in the client
 
-Not simulated: child emitters, RSX mirroring, distance fading, and 3D model particles (drawn as sprites). How the client draws velocity streaks has not been traced, so their length here is a guess.
+Not simulated: child emitters and distance fading.
 
 **Rendering:**
-- Particle mode rendering: billboard (modes 0-4), velocity-aligned streak (modes 2, 5)
+- Sprites placed as the client does it: all 10 particle modes, rectangle and diamond shapes, RSX mirroring
 - Blending as LU draws it: *EBLENDMODE picks one of five render batches (sub_01092380 / sub_010c7a80): 1 = ONE/ONE, 6 = SRCALPHA/ONE, 4 = alpha blend with alpha test and depth write, others = alpha blend
-- Textured billboarded quads with DDS texture loading (DXT1/3/5 software decode)
+- Textured sprites with DDS texture loading (DXT1/3/5 software decode)
 - Sprite atlas UV rect support for texture page sub-regions
 - TRAIL: particles stay behind when the emitter moves
 - Distance culling (DIST/DMIN from effect file)
@@ -40,8 +40,8 @@ Not simulated: child emitters, RSX mirroring, distance fading, and 3D model part
 
 **Editor:**
 - Property tree with all PSB fields using official ForkParticle names from MediaFX RE
-- Decoded particle mode display (Billboard, Velocity Streak, 3D Model, etc.)
-- Flag annotations (skip drag, spin direction overrides)
+- Decoded particle mode: which way the sprites face
+- Flag annotations (path following, spin direction overrides)
 - Point forces (position, strength, radius, repel/attract/turbulence), child emitters (reference assets), custom data chunks and the path curve
 - Animation track: fps, flags (which fields are interpolated), and every key's frame and emitter values, all editable; add/remove keys
 - Saving an unedited file reproduces it byte for byte; adding or removing textures or keys lays the file out again in MediaFX's order
@@ -95,8 +95,6 @@ Requires Qt6 (Widgets, OpenGLWidgets) and OpenGL.
 Reverse-engineered from:
 - **legouniverse.exe** — Complete particle simulation pipeline
 - **mediafx.exe** — Official ForkParticle field names and UI labels
-- **RenderParticleDLL.dll** — Particle rendering modes (billboard, velocity streak)
-- **GeomObjectDLL.dll** — 3D model particle rendering (.PAX format)
 
 ## License
 

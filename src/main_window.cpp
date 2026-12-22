@@ -892,14 +892,15 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
     {
         auto mode = lu::assets::decode_particle_mode(p.flags);
         static const char* modeNames[] = {
-            "Billboard", "Billboard (neg rot)", "Velocity Streak",
-            "Billboard Alt", "Billboard (neg rot 2)", "Velocity Streak (no drag)",
-            "3D Model", "3D Model (2)", "3D Model (neg rot)", "3D Model (4)"
+            "Faces the camera", "Faces +X", "Flat, faces -Y",
+            "Faces the attached object's X", "Flat on the emitter", "Faces away from the emitter",
+            "Along its velocity", "Upright, faces the camera", "Always upright, faces the camera",
+            "Upright, faces the camera (2)"
         };
         int mi = static_cast<int>(mode);
         QString modeStr = (mi >= 0 && mi <= 9) ? modeNames[mi] : "Unknown";
         addReadonly(hdr, "Particle Mode", QString("%1 (%2)").arg(modeStr).arg(mi));
-        if (p.flags & 0x100) addReadonly(hdr, "Skip Drag/Forces", "Yes (flags & 0x100)");
+        if (p.flags & 0x100) addReadonly(hdr, "Follows Path", "Yes, no drag or forces (flags & 0x100)");
         if (p.flags & 0x200000) addReadonly(hdr, "Spin Direction", "Always positive (flags & 0x200000)");
         if (p.flags & 0x400000) addReadonly(hdr, "Spin Direction", "Always negative (flags & 0x400000)");
     }

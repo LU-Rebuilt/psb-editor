@@ -24,6 +24,7 @@ struct EmitterInstance {
     std::vector<uint8_t> originalData;
     float transform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     float baseTransform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // original from effect file
+    float object[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // rotation of what it is attached to
     float prevTransform[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // previous frame for motion delta
     lu::assets::PsbEmitter sim; // the particles, and the client's rules for them
     bool disabled = false;      // the client would not create this emitter
@@ -37,6 +38,7 @@ struct EmitterInstance {
     int ds = 0;                 // DS: stored by the client, no reader found
     int se = 0;                 // SE: the client does not create the emitter
     int mt = 0;                 // MT: snap to terrain, flatten rotation
+    int rsx = 0;                // RSX: half the particles are mirrored
     float dist = 0.0f;          // DIST: max render distance
     float dmin = 0.0f;          // DMIN: min render distance
 

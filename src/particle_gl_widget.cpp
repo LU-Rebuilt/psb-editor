@@ -84,6 +84,7 @@ void ParticleGLWidget::loadEffect(const lu::assets::EffectFile& effect,
         em.ds = ee.ds;
         em.se = ee.se;
         em.mt = ee.mt;
+        em.rsx = ee.rsx;
         em.dist = ee.dist;
         em.dmin = ee.dmin;
         emitters_.push_back(std::move(em));
@@ -191,12 +192,16 @@ void ParticleGLWidget::tick() {
     for (auto& em : emitters_) {
         std::memcpy(em.prevTransform, em.transform, sizeof(em.transform));
         std::memcpy(em.transform, em.baseTransform, sizeof(em.transform));
+        static constexpr float kIdentity[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        std::memcpy(em.object, kIdentity, sizeof(em.object));
 
         // Emitter motion preview: as if attached to an object that orbits and bobs
         if (emitterMotion_) {
             const float angle = totalTime_ * 1.5f;
             const float c = std::cos(angle), s = std::sin(angle);
             if (em.rot > 0) {  // ROT: turn with that object
+                em.object[0] = c;  em.object[2] = s;
+                em.object[8] = -s; em.object[10] = c;
                 for (int col = 0; col < 4; ++col) {
                     const float x = em.baseTransform[col * 4], z = em.baseTransform[col * 4 + 2];
                     em.transform[col * 4] = c * x - s * z;
@@ -224,6 +229,10 @@ void ParticleGLWidget::tick() {
         if (em.disabled) continue;
         em.sim.loop = forceLoop_ || em.loop != 0;
         em.sim.emissionScale = emissionScale_;
+        em.sim.rsx = em.rsx != 0;
+        // FACING < 0: the .psb's own facing is not used
+        em.sim.mode = em.facing >= 0 ? lu::assets::decode_particle_mode(em.psb.flags)
+                                     : lu::assets::ParticleMode::Billboard;
         if (em.sim.dead && em.sim.loop) em.sim.restart();
         em.sim.update(em.psb, em.transform, clock_, rng_);
     }
@@ -293,12 +302,17 @@ void ParticleGLWidget::paintGL() {
         return emitters_[a].psb.blend_mode < emitters_[b].psb.blend_mode;
     });
 
-    // Camera position in world space (for distance culling)
-    float camYawR = orbitYaw_ * DEG_TO_RAD;
-    float camPitchR = orbitPitch_ * DEG_TO_RAD;
-    float camX = panX_ + zoom_ * std::sin(camYawR) * std::cos(camPitchR);
-    float camY = panY_ + zoom_ * std::sin(camPitchR);
-    float camZ = panZ_ + zoom_ * std::cos(camYawR) * std::cos(camPitchR);
+    // The camera, from the view matrix: its rows are right, up and back.
+    float view[16];
+    glGetFloatv(GL_MODELVIEW_MATRIX, view);
+    lu::assets::PsbCamera camera;
+    for (int k = 0; k < 3; ++k) {
+        camera.right[k] = view[k * 4];
+        camera.up[k] = view[k * 4 + 1];
+        camera.look[k] = -view[k * 4 + 2];
+        camera.place[k] = -(view[k * 4] * view[12] + view[k * 4 + 1] * view[13] + view[k * 4 + 2] * view[14]);
+    }
+    const float camX = camera.place[0], camY = camera.place[1], camZ = camera.place[2];
 
     for (size_t ei : renderOrder) {
         const auto& em = emitters_[ei];
@@ -316,7 +330,6 @@ void ParticleGLWidget::paintGL() {
 
         // The values now: the animation track can change them
         const lu::assets::PsbEmitterInfo& info = em.sim.info(psb);
-        const float emitterRotation = lu::assets::psb_emitter_rotation(info);
 
         // Blend mode: LU maps *EBLENDMODE to a render batch (sub_01092380) and each batch
         // has its own NiAlphaProperty (ParticleSubmitBuffer, sub_010c7a80). Depth test is on
@@ -360,18 +373,13 @@ void ParticleGLWidget::paintGL() {
                 });
         }
 
-        // Decode particle rendering mode from PSB flags
-        auto particleMode = lu::assets::decode_particle_mode(psb.flags);
-        bool isVelocityAligned =
-            (particleMode == lu::assets::ParticleMode::VelocityStreak ||
-             particleMode == lu::assets::ParticleMode::VelocityStreakNoDrag);
+        const bool rectangle = lu::assets::psb_is_rectangle(psb);
 
         for (size_t pi : particleOrder) {
             const auto& p = em.sim.particles[pi];
             float t = p.maxLife > 0.0f ? p.shownAge / p.maxLife : 0.0f;
             auto c = psb_lerp_color(info, t);
             float sz = psb_lerp_size(p, info, t);
-            const float hw = sz * info.scale[0], hh = sz * info.scale[1];
 
             // A track key has its own texture list; the file's is the edited view.
             const bool tracked = em.sim.trackInfo.has_value();
@@ -380,109 +388,26 @@ void ParticleGLWidget::paintGL() {
             float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
             if (em.hasTexture && texIdx < frames) {
                 if (tracked) {
-                    const auto& uv = info.assets[texIdx].uv;
-                    u0 = uv[0]; v0 = uv[1]; u1 = uv[2]; v1 = uv[3];
+                    const auto& cell = info.assets[texIdx].uv;
+                    u0 = cell[0]; v0 = cell[1]; u1 = cell[2]; v1 = cell[3];
                 } else {
-                    const auto& uv = psb.texture_uv_rects[texIdx];
-                    u0 = uv.u_min; v0 = uv.v_min; u1 = uv.u_max; v1 = uv.v_max;
+                    const auto& cell = psb.texture_uv_rects[texIdx];
+                    u0 = cell.u_min; v0 = cell.v_min; u1 = cell.u_max; v1 = cell.v_max;
                 }
             }
 
             glColor4f(c.r, c.g, c.b, c.a);
 
-            if (isVelocityAligned) {
-                // Velocity-aligned streak: quad stretches along velocity direction
-                // The particle becomes a streak/spark oriented by its velocity
-                float speed = std::sqrt(p.vx*p.vx + p.vy*p.vy + p.vz*p.vz);
-                if (speed < 0.001f) {
-                    // No velocity — fall back to billboard
-                    glPushMatrix();
-                    glTranslatef(p.x, p.y, p.z);
-                    glRotatef(orbitYaw_, 0, 1, 0);
-                    glRotatef(orbitPitch_, 1, 0, 0);
-                    glBegin(GL_QUADS);
-                    if (em.hasTexture) {
-                        glTexCoord2f(u0,v1); glVertex3f(-hw,-hh,0);
-                        glTexCoord2f(u1,v1); glVertex3f( hw,-hh,0);
-                        glTexCoord2f(u1,v0); glVertex3f( hw, hh,0);
-                        glTexCoord2f(u0,v0); glVertex3f(-hw, hh,0);
-                    } else {
-                        glVertex3f(-hw,-hh,0); glVertex3f(hw,-hh,0);
-                        glVertex3f(hw,hh,0); glVertex3f(-hw,hh,0);
-                    }
-                    glEnd();
-                    glPopMatrix();
-                } else {
-                    // Build streak quad aligned to velocity, perpendicular to camera
-                    float dirX = p.vx / speed, dirY = p.vy / speed, dirZ = p.vz / speed;
-
-                    // Camera direction (view vector)
-                    float cyR = orbitYaw_ * DEG_TO_RAD, cpR = orbitPitch_ * DEG_TO_RAD;
-                    float viewX = std::sin(cyR) * std::cos(cpR);
-                    float viewY = std::sin(cpR);
-                    float viewZ = std::cos(cyR) * std::cos(cpR);
-
-                    // Cross product: right = velocity × view (perpendicular to both)
-                    float rx = dirY * viewZ - dirZ * viewY;
-                    float ry = dirZ * viewX - dirX * viewZ;
-                    float rz = dirX * viewY - dirY * viewX;
-                    float rLen = std::sqrt(rx*rx + ry*ry + rz*rz);
-                    if (rLen > 0.001f) { rx /= rLen; ry /= rLen; rz /= rLen; }
-
-                    // Streak length proportional to speed, width = sz
-                    float halfW = hw * 0.5f;
-                    float halfL = hh + speed * 0.05f; // stretch by velocity
-
-                    // 4 corners: along velocity ± halfL, perpendicular ± halfW
-                    float x0 = p.x - dirX * halfL - rx * halfW;
-                    float y0 = p.y - dirY * halfL - ry * halfW;
-                    float z0 = p.z - dirZ * halfL - rz * halfW;
-                    float x1 = p.x + dirX * halfL - rx * halfW;
-                    float y1 = p.y + dirY * halfL - ry * halfW;
-                    float z1 = p.z + dirZ * halfL - rz * halfW;
-                    float x2 = p.x + dirX * halfL + rx * halfW;
-                    float y2 = p.y + dirY * halfL + ry * halfW;
-                    float z2 = p.z + dirZ * halfL + rz * halfW;
-                    float x3 = p.x - dirX * halfL + rx * halfW;
-                    float y3 = p.y - dirY * halfL + ry * halfW;
-                    float z3 = p.z - dirZ * halfL + rz * halfW;
-
-                    glBegin(GL_QUADS);
-                    if (em.hasTexture) {
-                        glTexCoord2f(u0,v1); glVertex3f(x0,y0,z0);
-                        glTexCoord2f(u1,v1); glVertex3f(x1,y1,z1);
-                        glTexCoord2f(u1,v0); glVertex3f(x2,y2,z2);
-                        glTexCoord2f(u0,v0); glVertex3f(x3,y3,z3);
-                    } else {
-                        glVertex3f(x0,y0,z0); glVertex3f(x1,y1,z1);
-                        glVertex3f(x2,y2,z2); glVertex3f(x3,y3,z3);
-                    }
-                    glEnd();
-                }
-            } else {
-                // Billboard modes (0, 1, 3, 4, and model fallback 6-9)
-                glPushMatrix();
-                glTranslatef(p.x, p.y, p.z);
-
-                // The effect's FACING only chooses whether the .psb's own facing
-                // flags apply (>= 0) or not; it is not a mode. Camera-facing here.
-                glRotatef(orbitYaw_, 0, 1, 0);
-                glRotatef(orbitPitch_, 1, 0, 0);
-                glRotatef((p.rotation + emitterRotation) / DEG_TO_RAD, 0, 0, 1);
-
-                glBegin(GL_QUADS);
-                if (em.hasTexture) {
-                    glTexCoord2f(u0,v1); glVertex3f(-hw,-hh,0);
-                    glTexCoord2f(u1,v1); glVertex3f( hw,-hh,0);
-                    glTexCoord2f(u1,v0); glVertex3f( hw, hh,0);
-                    glTexCoord2f(u0,v0); glVertex3f(-hw, hh,0);
-                } else {
-                    glVertex3f(-hw,-hh,0); glVertex3f(hw,-hh,0);
-                    glVertex3f(hw,hh,0); glVertex3f(-hw,hh,0);
-                }
-                glEnd();
-                glPopMatrix();
+            float corner[4][3];
+            lu::assets::psb_sprite_corners(p, info, em.sim.mode, rectangle, sz, em.transform,
+                                           em.object, camera, corner);
+            const float uv[4][2] = {{u0, v0}, {u0, v1}, {u1, v0}, {u1, v1}};
+            glBegin(GL_QUADS);
+            for (int k : {0, 1, 3, 2}) {
+                if (em.hasTexture) glTexCoord2fv(uv[k]);
+                glVertex3fv(corner[k]);
             }
+            glEnd();
         }
 
         if (em.hasTexture) {
