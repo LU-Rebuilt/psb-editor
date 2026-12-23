@@ -22,6 +22,7 @@
 #include <QBrush>
 #include <QSlider>
 #include <QCheckBox>
+#include <QCloseEvent>
 
 namespace psb_editor {
 
@@ -79,6 +80,7 @@ MainWindow::MainWindow(QWidget* parent)
 
     // Undo stack
     undoStack_ = new QUndoStack(this);
+    connect(undoStack_, &QUndoStack::cleanChanged, this, [this](bool clean) { setWindowModified(!clean); });
 
     // Menu
     auto* fileMenu = menuBar()->addMenu("&File");
@@ -291,7 +293,7 @@ bool MainWindow::openFile(const QString& path) {
 }
 
 void MainWindow::setTitle() {
-    QString title = "PSB Editor - " + QFileInfo(doc_.path).fileName();
+    QString title = "PSB Editor - " + QFileInfo(doc_.path).fileName().replace("[*]", "[*][*]") + "[*]";
     if (doc_.isEffect()) title += QString(" (emitters: %1)").arg(doc_.emitters.size());
     setWindowTitle(title);
 }
@@ -329,10 +331,37 @@ void MainWindow::onFileOpen() {
         "Open Particle File", lastDir,
         "Particle Files (*.psb *.txt *.peb *.pkg);;PSB Files (*.psb);;Effect Files (*.txt);;"
         "Particle Studio Projects (*.peb);;Particle Studio Packages (*.pkg);;All Files (*)");
-    if (!path.isEmpty()) {
+    if (!path.isEmpty() && confirmDiscard()) {
         settings.setValue("psb_last_open_dir", QFileInfo(path).absolutePath());
         openFile(path);
     }
+}
+
+// Asks about unsaved changes. False when the user wants to stay with the file.
+bool MainWindow::confirmDiscard() {
+    if (!loaded_ || undoStack_->isClean()) return true;
+    switch (QMessageBox::question(this, "Unsaved Changes", QString("Save the changes to %1?").arg(QFileInfo(doc_.path).fileName()),
+                                  QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save)) {
+        case QMessageBox::Save: return saveToFile(doc_.path);
+        case QMessageBox::Discard: return true;
+        default: return false;
+    }
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    if (confirmDiscard()) event->accept();
+    else event->ignore();
+}
+
+// Asks before replacing files that exist in the folder.
+static bool confirmReplace(QWidget* parent, const QString& folder, const QStringList& files) {
+    QStringList there;
+    for (const auto& f : files)
+        if (QFileInfo::exists(QDir(folder).filePath(f))) there << f;
+    if (there.isEmpty()) return true;
+    const QString list = there.mid(0, 10).join("\n") + (there.size() > 10 ? QString("\n... and %1 more").arg(there.size() - 10) : QString());
+    return QMessageBox::question(parent, "Replace Files?", "These files are already there:\n\n" + list + "\n\nReplace them?") ==
+           QMessageBox::Yes;
 }
 
 void MainWindow::onSave() {
@@ -352,6 +381,8 @@ void MainWindow::onSaveAs() {
     QString path = qt_common::FileBrowserDialog::getSaveFileName(this, "Save As", doc_.path, filter + ";;All Files (*)");
     if (path.isEmpty()) return;
     if (QFileInfo(path).suffix().isEmpty()) path += suffix;
+    // The file dialog has asked about the effect itself only.
+    if (!confirmReplace(this, QFileInfo(path).absolutePath(), doc_.emitterFilesFor(path))) return;
     if (saveToFile(path)) {
         setTitle();
         statusBar()->showMessage(QString("Saved: %1").arg(path), 5000);
@@ -361,6 +392,7 @@ void MainWindow::onSaveAs() {
 bool MainWindow::saveToFile(const QString& path) {
     try {
         doc_.save(path);
+        undoStack_->setClean();
         return true;
     } catch (const std::exception& e) {
         QMessageBox::warning(this, "Not Saved", e.what());
@@ -371,14 +403,7 @@ bool MainWindow::saveToFile(const QString& path) {
 // Pick a folder and ask before replacing files in it. Empty when cancelled.
 static QString chooseFolder(QWidget* parent, const QString& title, const QString& start, const QStringList& files) {
     const QString folder = QFileDialog::getExistingDirectory(parent, title, start, QFileDialog::DontUseNativeDialog);
-    if (folder.isEmpty()) return {};
-    QStringList there;
-    for (const auto& f : files)
-        if (QFileInfo::exists(QDir(folder).filePath(f))) there << f;
-    if (there.isEmpty()) return folder;
-    const QString list = there.mid(0, 10).join("\n") + (there.size() > 10 ? QString("\n... and %1 more").arg(there.size() - 10) : QString());
-    return QMessageBox::question(parent, "Replace Files?", "These files are already there:\n\n" + list + "\n\nReplace them?") ==
-                   QMessageBox::Yes ? folder : QString();
+    return !folder.isEmpty() && confirmReplace(parent, folder, files) ? folder : QString();
 }
 
 void MainWindow::onExportGameFiles() {
@@ -441,21 +466,22 @@ void MainWindow::onEditTextures() {
     if (doc_.emitters.empty() || doc_.emitters[index]->missing) return;
 
     auto emitter = doc_.emitters[index];
-    const auto before = EditTexturesCommand::state(emitter->psb);
+    const EmitterDoc before = *emitter;
     TextureEditorDialog dlg(emitter->psb, root, doc_.textures, this);
     dlg.exec();
-    if (dlg.wasModified())
-        undoStack_->push(new EditTexturesCommand(this, emitter, before, EditTexturesCommand::state(emitter->psb)));
+    if (!dlg.wasModified()) return;
+    emitter->psb.num_assets = static_cast<int32_t>(emitter->psb.texture_uv_rects.size());  // `assets` follows on saving
+    emitter->texturesDirty = true;
+    undoStack_->push(new EditEmitterCommand(this, "Edit Textures", emitter, before));
 }
 
-// Adding or removing keys and emitters moves the values that undo steps point at, so these
-// clear the undo history.
 void MainWindow::onAddKeyframe() {
     if (!loaded_ || doc_.emitters.empty()) return;
-    auto& doc = *doc_.emitters[selectedEmitter()];
+    const auto emitter = doc_.emitters[selectedEmitter()];
+    auto& doc = *emitter;
     if (doc.missing) return;
     auto& psb = doc.psb;
-    undoStack_->clear();
+    const EmitterDoc before = doc;
 
     // A key is a frame number plus a whole emitter info: snapshot the current emitter.
     if (psb.anim_track.empty()) {
@@ -473,16 +499,16 @@ void MainWindow::onAddKeyframe() {
     doc.layoutDirty = true;
 
     const QString done = QString("Added key %1 at frame %2").arg(tr.keys.size() - 1).arg(tr.keys.back().frame);
-    preview(false);
-    buildTree();
+    undoStack_->push(new EditEmitterCommand(this, "Add Keyframe", emitter, before));
     statusBar()->showMessage(done, 5000);
 }
 
 void MainWindow::onRemoveKeyframe() {
     if (!loaded_ || doc_.emitters.empty()) return;
-    auto& doc = *doc_.emitters[selectedEmitter()];
+    const auto emitter = doc_.emitters[selectedEmitter()];
+    auto& doc = *emitter;
     if (doc.psb.anim_track.empty()) return;
-    undoStack_->clear();
+    const EmitterDoc before = doc;
 
     auto& keys = doc.psb.anim_track[0].keys;
     if (!keys.empty()) keys.pop_back();
@@ -490,8 +516,7 @@ void MainWindow::onRemoveKeyframe() {
     if (left == 0) doc.psb.anim_track.clear();
     doc.layoutDirty = true;
 
-    preview(false);
-    buildTree();
+    undoStack_->push(new EditEmitterCommand(this, "Remove Keyframe", emitter, before));
     statusBar()->showMessage(QString("Removed key. %1 remaining").arg(left), 5000);
 }
 
@@ -507,14 +532,10 @@ void MainWindow::onAddEmitter() {
                                           QLineEdit::Normal, "", &ok);
     if (!ok || name.isEmpty()) return;
 
-    undoStack_->clear();
     lu::assets::EffectEmitter ee;  // starts with an identity transform
     ee.name = name.toStdString();
-    doc_.emitters.push_back(doc_.loadEffectEmitter(ee.name));
-    doc_.effect.emitters.push_back(std::move(ee));
-    preview(false);
-    setTitle();
-    buildTree();
+    auto emitter = doc_.loadEffectEmitter(ee.name);
+    undoStack_->push(new EmitterListCommand(this, true, std::move(ee), std::move(emitter)));
     statusBar()->showMessage(doc_.emitters.back()->missing
         ? QString("Added emitter %1, but there is no such .psb next to the effect").arg(name)
         : QString("Added emitter: %1").arg(name), 5000);
@@ -523,12 +544,7 @@ void MainWindow::onAddEmitter() {
 void MainWindow::onRemoveEmitter() {
     if (!loaded_ || doc_.kind != Document::Kind::Effect || doc_.effect.emitters.empty()) return;
 
-    undoStack_->clear();
-    doc_.effect.emitters.pop_back();
-    doc_.emitters.pop_back();
-    preview(false);
-    setTitle();
-    buildTree();
+    undoStack_->push(new EmitterListCommand(this, false, doc_.effect.emitters.back(), doc_.emitters.back()));
     statusBar()->showMessage(
         QString("Removed emitter. %1 remaining").arg(doc_.effect.emitters.size()), 5000);
 }
@@ -549,6 +565,21 @@ void MainWindow::applyChanges() {
     preview(false);
 }
 
+static void updateColorSwatch(QTreeWidgetItem* item, const lu::assets::PsbColor& c) {
+    item->setText(1, QString("(%1, %2, %3, %4)")
+        .arg(static_cast<double>(c.r), 0, 'f', 3)
+        .arg(static_cast<double>(c.g), 0, 'f', 3)
+        .arg(static_cast<double>(c.b), 0, 'f', 3)
+        .arg(static_cast<double>(c.a), 0, 'f', 3));
+
+    int r = std::clamp(static_cast<int>(c.r * 255), 0, 255);
+    int g = std::clamp(static_cast<int>(c.g * 255), 0, 255);
+    int b = std::clamp(static_cast<int>(c.b * 255), 0, 255);
+    item->setBackground(1, QBrush(QColor(r, g, b)));
+    int lum = (r * 299 + g * 587 + b * 114) / 1000;
+    item->setForeground(1, QBrush(lum < 128 ? Qt::white : Qt::black));
+}
+
 // ── Tree item editing ────────────────────────────────────────────────────────
 
 void MainWindow::onTreeItemChanged(QTreeWidgetItem* item, int column) {
@@ -567,10 +598,6 @@ void MainWindow::onTreeItemChanged(QTreeWidgetItem* item, int column) {
 
     switch (binding.type) {
         case FieldBinding::Float:
-        case FieldBinding::ColorR:
-        case FieldBinding::ColorG:
-        case FieldBinding::ColorB:
-        case FieldBinding::ColorA:
             newVal = text.toFloat(&ok);
             break;
         case FieldBinding::Uint:
@@ -589,59 +616,55 @@ void MainWindow::onTreeItemChanged(QTreeWidgetItem* item, int column) {
 
     double oldVal;
     if (binding.type == FieldBinding::Uint || binding.type == FieldBinding::Hex)
-        oldVal = *static_cast<uint32_t*>(binding.ptr);
+        oldVal = *static_cast<uint32_t*>(binding.ptr());
     else if (binding.type == FieldBinding::Int)
-        oldVal = *static_cast<int32_t*>(binding.ptr);
+        oldVal = *static_cast<int32_t*>(binding.ptr());
     else
-        oldVal = *static_cast<float*>(binding.ptr);
+        oldVal = *static_cast<float*>(binding.ptr());
 
     if (oldVal == newVal) return;
 
-    undoStack_->push(new EditFieldCommand(this, item, binding, oldVal, newVal));
+    undoStack_->push(new EditFieldCommand(this, item->text(0), binding, oldVal, newVal));
 }
 
-void MainWindow::refreshTreeItem(QTreeWidgetItem* item) {
-    auto it = bindings_.find(item);
-    if (it == bindings_.end()) {  // the tree was rebuilt since the edit
-        buildTree();
-        return;
+// An effect can name an emitter twice: its fields are in the tree twice, too.
+void MainWindow::refreshField(void* field) {
+    buildingTree_ = true;  // suppress itemChanged signal
+    for (const auto& [item, binding] : bindings_) {
+        if (binding.ptr() != field) continue;
+        showValue(item, binding);
+        if (auto it = colorItems_.find(item->parent()); it != colorItems_.end()) updateColorSwatch(it->first, *it->second);
     }
+    buildingTree_ = false;
+}
 
-    const auto& binding = it->second;
-    buildingTree_ = true; // suppress itemChanged signal
-
+void MainWindow::showValue(QTreeWidgetItem* item, const FieldBinding& binding) {
+    void* ptr = binding.ptr();
     switch (binding.type) {
-        case FieldBinding::Float:
-        case FieldBinding::ColorR:
-        case FieldBinding::ColorG:
-        case FieldBinding::ColorB:
-        case FieldBinding::ColorA: {
-            QString text = QString::number(static_cast<double>(*static_cast<float*>(binding.ptr)), 'f', 4);
+        case FieldBinding::Float: {
+            QString text = QString::number(static_cast<double>(*static_cast<float*>(ptr)), 'f', 4);
             if (!binding.unit.isEmpty()) text += " " + binding.unit;
             item->setText(1, text);
             break;
         }
         case FieldBinding::Uint:
-            item->setText(1, QString::number(*static_cast<uint32_t*>(binding.ptr)));
+            item->setText(1, QString::number(*static_cast<uint32_t*>(ptr)));
             break;
         case FieldBinding::Int:
-            item->setText(1, QString::number(*static_cast<int32_t*>(binding.ptr)));
+            item->setText(1, QString::number(*static_cast<int32_t*>(ptr)));
             break;
         case FieldBinding::Hex:
-            item->setText(1, QString("0x%1").arg(*static_cast<uint32_t*>(binding.ptr), 8, 16, QChar('0')));
+            item->setText(1, QString("0x%1").arg(*static_cast<uint32_t*>(ptr), 8, 16, QChar('0')));
             break;
     }
-
-    buildingTree_ = false;
 }
 
 // ── Undo command ─────────────────────────────────────────────────────────────
 
-EditFieldCommand::EditFieldCommand(MainWindow* window, QTreeWidgetItem* item,
-                                     MainWindow::FieldBinding binding,
-                                     double oldVal, double newVal)
-    : QUndoCommand(QString("Edit %1").arg(item->text(0)))
-    , window_(window), item_(item), binding_(binding)
+EditFieldCommand::EditFieldCommand(MainWindow* window, const QString& name, MainWindow::FieldBinding binding,
+                                   double oldVal, double newVal)
+    : QUndoCommand(QString("Edit %1").arg(name))
+    , window_(window), binding_(std::move(binding))
     , oldVal_(oldVal), newVal_(newVal)
 {}
 
@@ -649,80 +672,55 @@ void EditFieldCommand::undo() { set(oldVal_); }
 void EditFieldCommand::redo() { set(newVal_); }
 
 void EditFieldCommand::set(double value) {
+    void* ptr = binding_.ptr();
     if (binding_.type == MainWindow::FieldBinding::Uint ||
         binding_.type == MainWindow::FieldBinding::Hex)
-        *static_cast<uint32_t*>(binding_.ptr) = static_cast<uint32_t>(value);
+        *static_cast<uint32_t*>(ptr) = static_cast<uint32_t>(value);
     else if (binding_.type == MainWindow::FieldBinding::Int)
-        *static_cast<int32_t*>(binding_.ptr) = static_cast<int32_t>(value);
+        *static_cast<int32_t*>(ptr) = static_cast<int32_t>(value);
     else
-        *static_cast<float*>(binding_.ptr) = static_cast<float>(value);
-    window_->refreshTreeItem(item_);
+        *static_cast<float*>(ptr) = static_cast<float>(value);
+    window_->refreshField(ptr);
     window_->applyChanges();
 }
 
 bool EditFieldCommand::mergeWith(const QUndoCommand* other) {
     auto* cmd = static_cast<const EditFieldCommand*>(other);
-    if (cmd->item_ != item_ || cmd->binding_.ptr != binding_.ptr) return false;
+    if (cmd->binding_.ptr() != binding_.ptr()) return false;
     newVal_ = cmd->newVal_;
     return true;
 }
 
 // ── Tree building ────────────────────────────────────────────────────────────
 
-void MainWindow::addFloat(QTreeWidgetItem* parent, const QString& name,
-                           float& ref, const QString& unit) {
+QTreeWidgetItem* MainWindow::addField(QTreeWidgetItem* parent, const QString& name, FieldBinding::Type type, void* field,
+                                      const QString& unit) {
     auto* item = new QTreeWidgetItem(parent);
     item->setFlags(item->flags() | Qt::ItemIsEditable);
     item->setText(0, name);
-    QString text = QString::number(static_cast<double>(ref), 'f', 4);
-    if (!unit.isEmpty()) text += " " + unit;
-    item->setText(1, text);
-    bindings_[item] = {FieldBinding::Float, &ref, unit};
+    const FieldBinding binding{type, fieldBase_, static_cast<char*>(field) - fieldBase_(), unit};
+    showValue(item, binding);
+    bindings_[item] = binding;
+    return item;
 }
 
-void MainWindow::addUint(QTreeWidgetItem* parent, const QString& name, uint32_t& ref) {
-    auto* item = new QTreeWidgetItem(parent);
-    item->setFlags(item->flags() | Qt::ItemIsEditable);
-    item->setText(0, name);
-    item->setText(1, QString::number(ref));
-    bindings_[item] = {FieldBinding::Uint, &ref, {}};
+QTreeWidgetItem* MainWindow::addFloat(QTreeWidgetItem* parent, const QString& name, float& ref, const QString& unit) {
+    return addField(parent, name, FieldBinding::Float, &ref, unit);
 }
-
-void MainWindow::addInt(QTreeWidgetItem* parent, const QString& name, int32_t& ref) {
-    auto* item = new QTreeWidgetItem(parent);
-    item->setFlags(item->flags() | Qt::ItemIsEditable);
-    item->setText(0, name);
-    item->setText(1, QString::number(ref));
-    bindings_[item] = {FieldBinding::Int, &ref, {}};
+QTreeWidgetItem* MainWindow::addUint(QTreeWidgetItem* parent, const QString& name, uint32_t& ref) {
+    return addField(parent, name, FieldBinding::Uint, &ref);
 }
-
-void MainWindow::addHex(QTreeWidgetItem* parent, const QString& name, uint32_t& ref) {
-    auto* item = new QTreeWidgetItem(parent);
-    item->setFlags(item->flags() | Qt::ItemIsEditable);
-    item->setText(0, name);
-    item->setText(1, QString("0x%1").arg(ref, 8, 16, QChar('0')));
-    bindings_[item] = {FieldBinding::Hex, &ref, {}};
+QTreeWidgetItem* MainWindow::addInt(QTreeWidgetItem* parent, const QString& name, int32_t& ref) {
+    return addField(parent, name, FieldBinding::Int, &ref);
+}
+QTreeWidgetItem* MainWindow::addHex(QTreeWidgetItem* parent, const QString& name, uint32_t& ref) {
+    return addField(parent, name, FieldBinding::Hex, &ref);
 }
 
 void MainWindow::addReadonly(QTreeWidgetItem* parent, const QString& name, const QString& v) {
     auto* item = new QTreeWidgetItem(parent);
     item->setText(0, name);
     item->setText(1, v);
-}
-
-static void updateColorSwatch(QTreeWidgetItem* item, const lu::assets::PsbColor& c) {
-    item->setText(1, QString("(%1, %2, %3, %4)")
-        .arg(static_cast<double>(c.r), 0, 'f', 3)
-        .arg(static_cast<double>(c.g), 0, 'f', 3)
-        .arg(static_cast<double>(c.b), 0, 'f', 3)
-        .arg(static_cast<double>(c.a), 0, 'f', 3));
-
-    int r = std::clamp(static_cast<int>(c.r * 255), 0, 255);
-    int g = std::clamp(static_cast<int>(c.g * 255), 0, 255);
-    int b = std::clamp(static_cast<int>(c.b * 255), 0, 255);
-    item->setBackground(1, QBrush(QColor(r, g, b)));
-    int lum = (r * 299 + g * 587 + b * 114) / 1000;
-    item->setForeground(1, QBrush(lum < 128 ? Qt::white : Qt::black));
 }
 
 void MainWindow::addColor(QTreeWidgetItem* parent, const QString& name,
@@ -757,35 +755,20 @@ void MainWindow::onTreeItemDoubleClicked(QTreeWidgetItem* item, int column) {
     dlg.setOption(QColorDialog::ShowAlphaChannel, true);
     if (dlg.exec() != QDialog::Accepted) return;
 
-    QColor chosen = dlg.currentColor();
-    lu::assets::PsbColor oldColor = *c;
-    lu::assets::PsbColor newColor = {
-        chosen.redF(), chosen.greenF(), chosen.blueF(), chosen.alphaF()
-    };
-
-    // Push as 4 individual undo commands grouped via macro
+    // The picker knows 256 steps up to 1: only the parts changed in it are written.
+    const QColor chosen = dlg.currentColor();
+    const std::pair<int, int> parts[] = {{initial.red(), chosen.red()}, {initial.green(), chosen.green()},
+                                         {initial.blue(), chosen.blue()}, {initial.alpha(), chosen.alpha()}};
+    if (std::all_of(std::begin(parts), std::end(parts), [](const auto& p) { return p.first == p.second; })) return;
     undoStack_->beginMacro(QString("Edit %1").arg(item->text(0)));
-    // Find the R/G/B/A child items
-    for (int i = 0; i < item->childCount(); ++i) {
+    for (int i = 0; i < 4; ++i) {  // the child items R, G, B, A
         auto* child = item->child(i);
-        auto bit = bindings_.find(child);
-        if (bit == bindings_.end()) continue;
-        float oldVal = *static_cast<float*>(bit->second.ptr);
-        float newVal;
-        if (child->text(0) == "R") newVal = newColor.r;
-        else if (child->text(0) == "G") newVal = newColor.g;
-        else if (child->text(0) == "B") newVal = newColor.b;
-        else if (child->text(0) == "A") newVal = newColor.a;
-        else continue;
-        if (oldVal != newVal)
-            undoStack_->push(new EditFieldCommand(this, child, bit->second, oldVal, newVal));
+        const auto& binding = bindings_.at(child);
+        if (parts[i].first != parts[i].second)
+            undoStack_->push(new EditFieldCommand(this, child->text(0), binding, *static_cast<float*>(binding.ptr()),
+                                                  static_cast<float>(parts[i].second / 255.0)));
     }
     undoStack_->endMacro();
-
-    // Update swatch
-    buildingTree_ = true;
-    updateColorSwatch(item, *c);
-    buildingTree_ = false;
 }
 
 void MainWindow::buildTree() {
@@ -811,27 +794,27 @@ void MainWindow::buildTree() {
             auto* props = new QTreeWidgetItem(emRoot);
             props->setText(0, "Effect Properties");
             props->setExpanded(true);
+            fieldBase_ = [this, i] { return reinterpret_cast<char*>(&doc_.effect.emitters[i]); };
             addFloat(props, "Position X", ee.transform[12]);
             addFloat(props, "Position Y", ee.transform[13]);
             addFloat(props, "Position Z", ee.transform[14]);
             if (!doc_.isProject()) {
-            if (ee.time > 0)
-                addReadonly(props, "Trail Detach Age (TIME)", QString::number(static_cast<double>(ee.time), 'f', 3) + " s");
             addFloat(props, "Max Distance (DIST)", ee.dist);
             addFloat(props, "Min Distance (DMIN)", ee.dmin);
-
-            // FACING: only the sign matters to the client.
-            addReadonly(props, "Facing (FACING)", QString("%1 (%2)")
-                .arg(ee.facing >= 0 ? "Use the PSB's facing flags" : "Keep the instance's facing").arg(ee.facing));
-
-            // Boolean flags — show with descriptions
-            addReadonly(props, "Rotate (ROT)", ee.rot > 0 ? "Yes — turns with the object it is attached to" : "No — follows its position only");
-            addReadonly(props, "Trail (TRAIL)", ee.trail > 0 ? "Yes — particles that live at least TIME stay behind" : "No");
-            addReadonly(props, "DS", ee.ds > 0 ? "Set (no reader in the client)" : "No");
-            addReadonly(props, "Sub-Emitter (SE)", ee.se > 0 ? "Yes — only started by another emitter's particles" : "No");
-            addReadonly(props, "Terrain Snap (MT)", ee.mt > 0 ? "Yes — snapped to terrain, rotation flattened" : "No");
-            addReadonly(props, "Loop (LOOP)", ee.loop > 0 ? "Yes — restarts when its timeline ends" : "No");
-            addReadonly(props, "Mirror (RSX)", ee.rsx > 0 ? "Yes — half the particles mirrored in X" : "No");
+            auto flag = [&](const QString& name, int32_t& value, const QString& tip) {
+                auto* item = addInt(props, name, value);
+                item->setToolTip(0, tip);
+                item->setToolTip(1, tip);
+            };
+            flag("Facing (FACING)", ee.facing, "0 or more: the PSB's facing flags. Below 0: keep the instance's facing");
+            flag("Rotate (ROT)", ee.rot, "1: turns with the object it is attached to. 0: follows its position only");
+            flag("Trail (TRAIL)", ee.trail, "1: particles that live at least TIME stay behind");
+            addFloat(props, "Trail Detach Age (TIME)", ee.time, "s");
+            flag("DS", ee.ds, "The client stores it and never reads it");
+            flag("Sub-Emitter (SE)", ee.se, "1: only started by another emitter's particles");
+            flag("Terrain Snap (MT)", ee.mt, "1: snapped to terrain, rotation flattened");
+            flag("Loop (LOOP)", ee.loop, "1: restarts when its timeline ends");
+            flag("Mirror (RSX)", ee.rsx, "1: half the particles mirrored in X");
             {
                 QString prio = QString::number(ee.prio);
                 for (const auto& e : ee.prio_list)
@@ -843,25 +826,114 @@ void MainWindow::buildTree() {
             }  // a project has none of these settings
 
             // PSB particle data for this emitter
-            if (!emitter.missing) buildPsbTree(emRoot, emitter.psb);
+            if (!emitter.missing) buildPsbTree(emRoot, doc_.emitters[i]);
         }
     } else {
         // Single PSB mode
-        buildPsbTree(nullptr, doc_.emitters[0]->psb);
+        buildPsbTree(nullptr, doc_.emitters[0]);
     }
 
     tree_->expandToDepth(1);
     buildingTree_ = false;
 }
 
-void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
-    // If parent is null, add directly to tree root; otherwise add as children
-    auto addItem = [&](const QString& label) -> QTreeWidgetItem* {
-        if (parent) return new QTreeWidgetItem(parent);
-        return new QTreeWidgetItem(tree_);
+// What an emitter and each key of its animation have alike.
+void MainWindow::buildInfoTree(QTreeWidgetItem* parent, lu::assets::PsbEmitterInfo& p, bool key) {
+    auto makeSection = [&](const QString& label) -> QTreeWidgetItem* {
+        auto* item = parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(tree_);
+        item->setText(0, label);
+        return item;
     };
 
-    // Helper: add section item to parent or tree root
+    // Colors — official ForkParticle names from MediaFX
+    auto* colors = makeSection("Colors");
+    colors->setExpanded(!key);
+    addColor(colors, "Initial Color (*PICOLOR)", p.initial_color);
+    addColor(colors, "Transitional Color 1 (*PTCOLOR1)", p.trans_color_1);
+    addColor(colors, "Transitional Color 2 (*PTCOLOR2)", p.trans_color_2);
+    addColor(colors, "Final Color (*PFCOLOR)", p.final_color);
+    addColor(colors, "Tint (*TINT)", p.tint);
+    addFloat(colors, "Color Ratio 1 (*PCOLORRATIO)", p.color_ratio_1);
+    addFloat(colors, "Color Ratio 2 (*PCOLORRATIO2)", p.color_ratio_2);
+
+    // Particle Properties
+    auto* particle = makeSection("Particle Properties");
+    particle->setExpanded(!key);
+    addFloat(particle, "Life Min (*PLIFEMIN)", p.life_min, "s");
+    addFloat(particle, "Life Max (*PLIFEVAR)", p.life_var, "s");
+    addFloat(particle, "Velocity Min (*PVELMIN)", p.vel_min, "u/s");
+    addFloat(particle, "Velocity Max (*PVELVAR)", p.vel_var, "u/s");
+
+    // Scale
+    auto* size = makeSection("Scale");
+    size->setExpanded(!key);
+    addFloat(size, "Initial Scale Max (*PISCALE)", p.initial_scale);
+    addFloat(size, "Transitional Scale Max (*PTSCALE)", p.trans_scale);
+    addFloat(size, "Final Scale Max (*PFSCALE)", p.final_scale);
+    addFloat(size, "Scale Ratio (*PSCALERATIO)", p.scale_ratio);
+    addFloat(size, "Scale X (*SCALE[0])", p.scale[0]);
+    addFloat(size, "Scale Y (*SCALE[1])", p.scale[1]);
+    addFloat(size, "Scale Z (*SCALE[2])", p.scale[2]);
+    addFloat(size, "Scale W (*SCALE[3])", p.scale[3]);
+    addFloat(size, "Initial Scale Min (*ISCALEMIN)", p.iscale_var);
+    addFloat(size, "Transitional Scale Min (*TSCALEMIN)", p.tscale_var);
+    addFloat(size, "Final Scale Min (*FSCALEMIN)", p.fscale_var);
+
+    // Rotation & Drag
+    auto* rot = makeSection("Rotation / Drag");
+    addFloat(rot, "Rotation Min (*PROTMIN)", p.rot_min, "rad/s");
+    addFloat(rot, "Rotation Max (*PROTVAR)", p.rot_var, "rad/s");
+    addFloat(rot, "Drag (*PDRAG)", p.drag);
+    addFloat(rot, "Rotation X (*ROTATION[0])", p.rotation[0], "deg");
+    addFloat(rot, "Rotation Y (*ROTATION[1])", p.rotation[1], "deg");
+    addFloat(rot, "Rotation Z (*ROTATION[2])", p.rotation[2], "deg");
+    addFloat(rot, "Rotation W (*ROTATION[3])", p.rotation[3], "deg");
+
+    // Emitter Properties
+    auto* emitter = makeSection("Emitter Properties");
+    emitter->setExpanded(!key);
+    addFloat(emitter, "Emit Rate (*ERATE)", p.emit_rate, "/s");
+    addFloat(emitter, "Gravity (*EGRAVITY)", p.gravity, "u/s2");
+    addFloat(emitter, "Cone Radius (*ECONERAD)", p.cone_radius, "spread at 10 units");
+    addFloat(emitter, "Max Particles (*EMAXPARTICLE)", p.max_particles);
+    addFloat(emitter, "Plane W (*EPLANEW)", p.plane_w);
+    addFloat(emitter, "Plane H (*EPLANEH)", p.plane_h);
+    addFloat(emitter, "Plane D (*EPLANED)", p.plane_d);
+    addUint(emitter, "Volume Type (*EVOLUME)", p.volume_type);
+    addFloat(emitter, "Sim Life (*ESIMLIFE)", p.sim_life, "s");
+    addFloat(emitter, "Emitter Life (*ELIFE)", p.emitter_life, "s");
+    addInt(emitter, "Burst Count (*NBURST)", p.num_burst);
+
+    // Rendering
+    auto* render = makeSection("Rendering");
+    addReadonly(render, "Blend Mode",
+        QString("%1 (%2)").arg(blendModeName(p.blend_mode)).arg(p.blend_mode));
+    addInt(render, "Blend Mode ID (*EBLENDMODE)", p.blend_mode);
+    addFloat(render, "Time Delta Mult (*TDELTAMULT)", p.time_delta_mult, "x");
+    addFloat(render, "Anim Speed (*ANMSPEED)", p.anim_speed);
+    addReadonly(render, "Emission Assets (*NUMEMISSIONASSETS)", QString::number(p.num_emission_assets));
+
+    // Bounds
+    auto* bounds = makeSection("Bounds (AABB)");
+    addFloat(bounds, "Min X", p.bounds_min[0]);
+    addFloat(bounds, "Min Y", p.bounds_min[1]);
+    addFloat(bounds, "Min Z", p.bounds_min[2]);
+    addFloat(bounds, "Max X", p.bounds_max[0]);
+    addFloat(bounds, "Max Y", p.bounds_max[1]);
+    addFloat(bounds, "Max Z", p.bounds_max[2]);
+
+    // Emitter Offset
+    auto* offset = makeSection("Emitter Offset (*OFFSET)");
+    addFloat(offset, "Offset X", p.emitter_offset_x);
+    addFloat(offset, "Offset Y", p.emitter_offset_y);
+    addFloat(offset, "Offset Z", p.emitter_offset_z);
+}
+
+void MainWindow::buildPsbTree(QTreeWidgetItem* parent, const std::shared_ptr<EmitterDoc>& doc) {
+    auto& p = doc->psb;
+    fieldBase_ = [doc] { return reinterpret_cast<char*>(&doc->psb); };
+
+    // Sections go to the tree's root without a parent
     auto makeSection = [&](const QString& label) -> QTreeWidgetItem* {
         auto* item = parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(tree_);
         item->setText(0, label);
@@ -895,82 +967,7 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
         if (p.flags & 0x400000) addReadonly(hdr, "Spin Direction", "Always negative (flags & 0x400000)");
     }
 
-    // Colors — official ForkParticle names from MediaFX
-    auto* colors = makeSection("Colors");
-    colors->setExpanded(true);
-    addColor(colors, "Initial Color (*PICOLOR)", p.initial_color);
-    addColor(colors, "Transitional Color 1 (*PTCOLOR1)", p.trans_color_1);
-    addColor(colors, "Transitional Color 2 (*PTCOLOR2)", p.trans_color_2);
-    addColor(colors, "Final Color (*PFCOLOR)", p.final_color);
-    addColor(colors, "Tint (*TINT)", p.tint);
-    addFloat(colors, "Color Ratio 1 (*PCOLORRATIO)", p.color_ratio_1);
-    addFloat(colors, "Color Ratio 2 (*PCOLORRATIO2)", p.color_ratio_2);
-
-    // Particle Properties
-    auto* particle = makeSection("Particle Properties");
-    particle->setExpanded(true);
-    addFloat(particle, "Life Min (*PLIFEMIN)", p.life_min, "s");
-    addFloat(particle, "Life Variance (*PLIFEVAR)", p.life_var, "s");
-    addFloat(particle, "Velocity Min (*PVELMIN)", p.vel_min, "u/s");
-    addFloat(particle, "Velocity Variance (*PVELVAR)", p.vel_var, "u/s");
-
-    // Scale
-    auto* size = makeSection("Scale");
-    size->setExpanded(true);
-    addFloat(size, "Initial Scale (*PISCALE)", p.initial_scale);
-    addFloat(size, "Transitional Scale (*PTSCALE)", p.trans_scale);
-    addFloat(size, "Final Scale (*PFSCALE)", p.final_scale);
-    addFloat(size, "Scale Ratio (*PSCALERATIO)", p.scale_ratio);
-    addFloat(size, "Scale X (*SCALE[0])", p.scale[0]);
-    addFloat(size, "Scale Y (*SCALE[1])", p.scale[1]);
-    addFloat(size, "Scale Z (*SCALE[2])", p.scale[2]);
-    addFloat(size, "Scale W (*SCALE[3])", p.scale[3]);
-    addFloat(size, "IScale Variation (*ISCALEMIN)", p.iscale_var);
-    addFloat(size, "TScale Variation (*TSCALEMIN)", p.tscale_var);
-    addFloat(size, "FScale Variation (*FSCALEMIN)", p.fscale_var);
-
-    // Rotation & Drag
-    auto* rot = makeSection("Rotation / Drag");
-    addFloat(rot, "Rotation Min (*PROTMIN)", p.rot_min, "rad/s");
-    addFloat(rot, "Rotation Variance (*PROTVAR)", p.rot_var, "rad/s");
-    addFloat(rot, "Drag (*PDRAG)", p.drag);
-    addFloat(rot, "Rotation X (*ROTATION[0])", p.rotation[0], "deg");
-    addFloat(rot, "Rotation Y (*ROTATION[1])", p.rotation[1], "deg");
-    addFloat(rot, "Rotation Z (*ROTATION[2])", p.rotation[2], "deg");
-    addFloat(rot, "Rotation W (*ROTATION[3])", p.rotation[3], "deg");
-
-    // Emitter Properties
-    auto* emitter = makeSection("Emitter Properties");
-    emitter->setExpanded(true);
-    addFloat(emitter, "Emit Rate (*ERATE)", p.emit_rate, "/s");
-    addFloat(emitter, "Gravity (*EGRAVITY)", p.gravity, "u/s2");
-    addFloat(emitter, "Cone Radius (*ECONERAD)", p.cone_radius, "spread at 10 units");
-    addFloat(emitter, "Max Particles (*EMAXPARTICLE)", p.max_particles);
-    addFloat(emitter, "Plane W (*EPLANEW)", p.plane_w);
-    addFloat(emitter, "Plane H (*EPLANEH)", p.plane_h);
-    addFloat(emitter, "Plane D (*EPLANED)", p.plane_d);
-    addUint(emitter, "Volume Type (*EVOLUME)", p.volume_type);
-    addFloat(emitter, "Sim Life (*ESIMLIFE)", p.sim_life, "s");
-    addFloat(emitter, "Emitter Life (*ELIFE)", p.emitter_life, "s");
-    addInt(emitter, "Burst Count (*NBURST)", p.num_burst);
-
-    // Rendering
-    auto* render = makeSection("Rendering");
-    addReadonly(render, "Blend Mode",
-        QString("%1 (%2)").arg(blendModeName(p.blend_mode)).arg(p.blend_mode));
-    addInt(render, "Blend Mode ID (*EBLENDMODE)", p.blend_mode);
-    addFloat(render, "Time Delta Mult (*TDELTAMULT)", p.time_delta_mult, "x");
-    addFloat(render, "Anim Speed (*ANMSPEED)", p.anim_speed);
-    addReadonly(render, "Emission Assets (*NUMEMISSIONASSETS)", QString::number(p.num_emission_assets));
-
-    // Bounds
-    auto* bounds = makeSection("Bounds (AABB)");
-    addFloat(bounds, "Min X", p.bounds_min[0]);
-    addFloat(bounds, "Min Y", p.bounds_min[1]);
-    addFloat(bounds, "Min Z", p.bounds_min[2]);
-    addFloat(bounds, "Max X", p.bounds_max[0]);
-    addFloat(bounds, "Max Y", p.bounds_max[1]);
-    addFloat(bounds, "Max Z", p.bounds_max[2]);
+    buildInfoTree(parent, p);
 
     // Path Properties
     auto* path = makeSection("Path Properties");
@@ -988,6 +985,7 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
     auto* forces = makeSection(QString("Point Forces (%1)").arg(p.forces.size()));
     for (size_t i = 0; i < p.forces.size(); ++i) {
         auto& f = p.forces[i];
+        fieldBase_ = [doc, i] { return reinterpret_cast<char*>(&doc->psb.forces[i]); };
         auto* fi = new QTreeWidgetItem(forces);
         fi->setText(0, QString("Force %1").arg(i));
         int t = static_cast<int>(f.type);
@@ -1019,12 +1017,6 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
         }
     }
 
-    // Emitter Offset
-    auto* offset = makeSection("Emitter Offset (*OFFSET)");
-    addFloat(offset, "Offset X", p.emitter_offset_x);
-    addFloat(offset, "Offset Y", p.emitter_offset_y);
-    addFloat(offset, "Offset Z", p.emitter_offset_z);
-
     // Textures — each entry is a sprite variant randomly assigned to particles
     auto* tex = makeSection(QString("Sprite Textures (%1)").arg(p.textures.size()));
     tex->setExpanded(true);
@@ -1047,6 +1039,7 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
     // Animation track (if present): each key is a frame number plus a whole emitter info
     if (!p.anim_track.empty()) {
         auto& tr = p.anim_track[0];
+        fieldBase_ = [doc] { return reinterpret_cast<char*>(&doc->psb.anim_track[0]); };
         auto* anim = makeSection(QString("Animation Track (%1 keys)").arg(tr.keys.size()));
         if (!tr.name_string().empty())
             addReadonly(anim, "Name", QString::fromStdString(tr.name_string()));
@@ -1057,29 +1050,13 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
         for (size_t i = 0; i < tr.keys.size(); ++i) {
             auto& key = tr.keys[i];
             auto& kf = key.info;
+            fieldBase_ = [doc, i] { return reinterpret_cast<char*>(&doc->psb.anim_track[0].keys[i]); };
             auto* kfItem = new QTreeWidgetItem(anim);
             kfItem->setText(0, QString("Key %1").arg(i));
             kfItem->setText(1, QString("frame %1").arg(key.frame));
             addUint(kfItem, "Frame", key.frame);
-            addColor(kfItem, "Initial Color", kf.initial_color);
-            addColor(kfItem, "Trans Color 1", kf.trans_color_1);
-            addColor(kfItem, "Trans Color 2", kf.trans_color_2);
-            addColor(kfItem, "Final Color", kf.final_color);
-            addColor(kfItem, "Tint", kf.tint);
-            addFloat(kfItem, "Life Min", kf.life_min, "s");
-            addFloat(kfItem, "Life Max", kf.life_var, "s");
-            addFloat(kfItem, "Velocity Min", kf.vel_min, "u/s");
-            addFloat(kfItem, "Velocity Max", kf.vel_var, "u/s");
-            addFloat(kfItem, "Initial Scale", kf.initial_scale);
-            addFloat(kfItem, "Trans Scale", kf.trans_scale);
-            addFloat(kfItem, "Final Scale", kf.final_scale);
-            addFloat(kfItem, "Rot Min", kf.rot_min, "rad/s");
-            addFloat(kfItem, "Rot Var", kf.rot_var, "rad/s");
-            addFloat(kfItem, "Drag", kf.drag);
-            addFloat(kfItem, "Emit Rate", kf.emit_rate, "/s");
-            addFloat(kfItem, "Gravity", kf.gravity, "u/s2");
-            addFloat(kfItem, "Cone Radius", kf.cone_radius, "spread at 10 units");
-            addFloat(kfItem, "Max Particles", kf.max_particles);
+            addHex(kfItem, "Flags (*PFLAGS)", kf.flags);
+            buildInfoTree(kfItem, kf, true);
             if (!kf.assets.empty())
                 addReadonly(kfItem, "Textures", QString::number(kf.assets.size()));
             if (!kf.forces.empty())
@@ -1088,28 +1065,44 @@ void MainWindow::buildPsbTree(QTreeWidgetItem* parent, lu::assets::PsbFile& p) {
     }
 }
 
-// ── EditTexturesCommand ──────────────────────────────────────────────────────
+// ── Whole emitters ───────────────────────────────────────────────────────────
 
-EditTexturesCommand::State EditTexturesCommand::state(const lu::assets::PsbFile& psb) {
-    return {psb.textures, psb.texture_uv_rects, psb.assets};
-}
-
-EditTexturesCommand::EditTexturesCommand(MainWindow* window, std::shared_ptr<EmitterDoc> emitter, State before, State after)
-    : QUndoCommand("Edit Textures")
-    , window_(window), emitter_(std::move(emitter)), before_(std::move(before)), after_(std::move(after))
+EditEmitterCommand::EditEmitterCommand(MainWindow* window, const QString& text, std::shared_ptr<EmitterDoc> emitter, const EmitterDoc& before)
+    : QUndoCommand(text), window_(window), emitter_(std::move(emitter)), before_(state(before)), after_(state(*emitter_))
 {}
 
-void EditTexturesCommand::undo() { apply(before_); }
-void EditTexturesCommand::redo() { apply(after_); }
+EditEmitterCommand::State EditEmitterCommand::state(const EmitterDoc& e) { return {e.psb, e.layoutDirty, e.texturesDirty}; }
 
-void EditTexturesCommand::apply(const State& s) {
-    auto& psb = emitter_->psb;
-    psb.textures = s.textures;
-    psb.texture_uv_rects = s.uvs;
-    psb.assets = s.assets;
-    psb.num_assets = static_cast<int32_t>(s.uvs.size());  // one per asset; `assets` follows on saving
-    emitter_->texturesDirty = true;
+void EditEmitterCommand::undo() { apply(before_); }
+void EditEmitterCommand::redo() { apply(after_); }
+
+// With the flags of that moment: a save in between has laid the file out for the other state.
+void EditEmitterCommand::apply(const State& s) {
+    emitter_->psb = s.psb;
+    emitter_->layoutDirty = s.layoutDirty;
+    emitter_->texturesDirty = s.texturesDirty;
     window_->preview(false);
+    window_->buildTree();
+}
+
+EmitterListCommand::EmitterListCommand(MainWindow* window, bool add, lu::assets::EffectEmitter line, std::shared_ptr<EmitterDoc> emitter)
+    : QUndoCommand(add ? "Add Emitter" : "Remove Emitter"), window_(window), add_(add), line_(std::move(line)), emitter_(std::move(emitter))
+{}
+
+void EmitterListCommand::undo() { apply(!add_); }
+void EmitterListCommand::redo() { apply(add_); }
+
+void EmitterListCommand::apply(bool add) {
+    auto& doc = window_->doc_;
+    if (add) {
+        doc.effect.emitters.push_back(line_);
+        doc.emitters.push_back(emitter_);
+    } else {
+        doc.effect.emitters.pop_back();
+        doc.emitters.pop_back();
+    }
+    window_->preview(false);
+    window_->setTitle();
     window_->buildTree();
 }
 

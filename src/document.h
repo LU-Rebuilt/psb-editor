@@ -53,6 +53,9 @@ struct Document {
     // changed; at a new place, all of them. An unedited file comes out byte for byte.
     void save(const QString& to);
 
+    // The .psb files that saving an effect there writes besides the ones it came from.
+    QStringList emitterFilesFor(const QString& to) const;
+
     // Writes the effect .txt and the .psb files the game needs for a project. Emitters
     // hidden in the project are left out. Returns the names of the files written, or with
     // `write` false, the files that would be.

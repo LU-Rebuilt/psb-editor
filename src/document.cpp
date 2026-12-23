@@ -149,6 +149,14 @@ Document Document::open(const QString& path) {
     return d;
 }
 
+QStringList Document::emitterFilesFor(const QString& to) const {
+    QStringList names;
+    if (kind != Kind::Effect || QFileInfo(to).absoluteDir() == QFileInfo(path).absoluteDir()) return names;
+    for (const auto& e : emitters)
+        if (const QString name = QFileInfo(e->file).fileName(); !e->missing && !names.contains(name)) names << name;
+    return names;
+}
+
 void Document::save(const QString& to) {
     switch (kind) {
         case Kind::Psb:

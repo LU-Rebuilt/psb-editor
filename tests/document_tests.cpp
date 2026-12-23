@@ -1,10 +1,11 @@
-// Tests for opening, saving and exporting.
+// Tests for opening, saving, exporting and undoing.
 //
 //   psb_editor_tests                      made-up files
 //   psb_editor_tests <list of paths>      also opens and saves every listed file: an unedited
 //                                         file must come out byte for byte
 
 #include "document.h"
+#include "main_window.h"
 
 #include "forkparticle/peb/peb_reader.h"
 #include "forkparticle/peb/peb_writer.h"
@@ -12,10 +13,18 @@
 #include "forkparticle/psb/psb_reader.h"
 #include "forkparticle/psb/psb_writer.h"
 
+#include <QAction>
+#include <QApplication>
+#include <QDialog>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSettings>
 #include <QTemporaryDir>
+#include <QTimer>
 
 #include <cstdio>
 #include <cstring>
@@ -98,6 +107,8 @@ static void test_effect() {
 
     // At a new place the effect is complete.
     CHECK(QDir(dir.path()).mkdir("new"));
+    CHECK(d.emitterFilesFor(dir.filePath("copy.txt")).isEmpty());
+    CHECK(d.emitterFilesFor(dir.filePath("new/copy.txt")) == (QStringList{"smoke.psb", "fire.psb"}));
     d.save(dir.filePath("new/copy.txt"));
     CHECK(read(dir.filePath("new/fire.psb")) == fire);
     CHECK(psb_parse(read(dir.filePath("new/smoke.psb"))).life_var == 9);
@@ -181,7 +192,127 @@ static void test_package() {
     CHECK(!QFile::exists(dir.filePath("up.x")));
 }
 
+static void trigger(MainWindow& w, const QString& text) {
+    for (auto* a : w.findChildren<QAction*>())
+        if (a->text() == text) return a->trigger();
+    CHECK(!"no such menu entry");
+}
+
+static QTreeWidgetItem* row(MainWindow& w, const QString& text, int n = 0) {
+    const auto found = w.findChild<QTreeWidget*>()->findItems(text, Qt::MatchExactly | Qt::MatchRecursive);
+    CHECK(found.size() > n);
+    return found.value(n);
+}
+
+// Does something in the dialog that opens next.
+template <class F> static void in_dialog(F f) {
+    QTimer::singleShot(0, [f] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        CHECK(dialog);
+        if (dialog) f(dialog);
+    });
+}
+
+static void test_undo() {
+    QTemporaryDir dir;
+    PsbFile p = emitter(1);
+    p.assets.push_back(p.assets[0]);
+    p.assets[1].set_key("second.tga");
+    p.forces.resize(2);
+    p.forces[1].strength = 7;
+    psb_relayout(p);
+    const QString file = dir.filePath("a.psb");
+    write(file, psb_write(p));
+    const auto original = read(file);
+
+    MainWindow w;
+    CHECK(w.openFile(file));
+    auto* stack = w.findChild<QUndoStack*>();
+    auto save_is_original = [&] {
+        trigger(w, "&Save");
+        return read(file) == original;
+    };
+
+    // Saved in between, an undone change must still give back the old file.
+    in_dialog([](QDialog* d) {
+        d->findChild<QListWidget*>()->setCurrentRow(1);
+        for (auto* b : d->findChildren<QPushButton*>())
+            if (b->text() == "Remove") b->click();
+        d->accept();
+    });
+    trigger(w, "Edit &Textures...");
+    CHECK(stack->count() == 1);
+    CHECK(!save_is_original());
+    CHECK(psb_parse(read(file)).assets.size() == 1);
+    CHECK(psb_parse(read(file)).forces.at(1).strength == 7);
+    stack->undo();
+    CHECK(w.isWindowModified());
+    CHECK(save_is_original());
+    CHECK(!w.isWindowModified());
+
+    // Keys, and values in them, undo in one line.
+    trigger(w, "Add &Keyframe");
+    trigger(w, "Add &Keyframe");
+    row(w, "Final Scale Max (*PFSCALE)", 1)->setText(1, "4");  // of the first key
+    row(w, "Life Max (*PLIFEVAR)")->setText(1, "3 s");
+    trigger(w, "Remove Last Keyframe");
+    CHECK(!save_is_original());
+    {
+        const auto now = psb_parse(read(file));
+        CHECK(now.life_var == 3 && now.anim_track.at(0).keys.size() == 1 && now.anim_track[0].keys[0].info.final_scale == 4);
+        CHECK(now.forces.at(1).strength == 7);
+    }
+    const auto edited = read(file);
+    while (stack->canUndo()) stack->undo();
+    CHECK(save_is_original());
+    while (stack->canRedo() && stack->index() < stack->count()) stack->redo();
+    trigger(w, "&Save");
+    CHECK(read(file) == edited);
+
+    // Closing with changes asks.
+    row(w, "Life Max (*PLIFEVAR)")->setText(1, "8");
+    CHECK(w.isWindowModified());
+    auto answer = [](QMessageBox::StandardButton b) {
+        in_dialog([b](QDialog* d) { qobject_cast<QMessageBox*>(d)->button(b)->click(); });
+    };
+    answer(QMessageBox::Cancel);
+    CHECK(!w.close());
+    CHECK(read(file) == edited);
+    answer(QMessageBox::Save);
+    CHECK(w.close());
+    CHECK(psb_parse(read(file)).life_var == 8);
+}
+
+static void test_undo_effect() {
+    QTemporaryDir dir;
+    write(dir.filePath("fx.txt"), std::string("EMITTERNAME: smoke\nLOOP: 1\n"));
+    write(dir.filePath("smoke.psb"), psb_write(emitter(1)));
+    write(dir.filePath("fire.psb"), psb_write(emitter(3)));
+    const auto before = read(dir.filePath("fx.txt"));
+    MainWindow w;
+    CHECK(w.openFile(dir.filePath("fx.txt")));
+    row(w, "Loop (LOOP)")->setText(1, "0");
+    trigger(w, "Remove Last Emitter");
+    auto* stack = w.findChild<QUndoStack*>();
+    CHECK(stack->count() == 2);
+    stack->undo();
+    CHECK(row(w, "Loop (LOOP)")->text(1) == "0");
+    stack->undo();
+    CHECK(row(w, "Loop (LOOP)")->text(1) == "1");
+    trigger(w, "&Save");
+    CHECK(read(dir.filePath("fx.txt")) == before);
+}
+
 int main(int argc, char** argv) {
+    // Not the user's settings.
+    QTemporaryDir settings;
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+    QApplication app(argc, argv);
+    app.setOrganizationName("LU-Rebuilt");
+    app.setApplicationName("PsbEditorTests");
+    test_undo();
+    test_undo_effect();
     test_effect();
     test_project();
     test_package();

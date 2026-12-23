@@ -60,7 +60,7 @@ All four can be edited and saved. An unedited file comes out byte for byte. Savi
 - Animation track: fps, flags (which fields are interpolated), and every key's frame and emitter values, all editable; add/remove keys
 - Saving an unedited file reproduces it byte for byte; adding or removing textures or keys lays the file out again in MediaFX's order
 - Color swatches with color picker (double-click)
-- Undo/redo for all edits
+- Undo/redo for all edits, and a question before unsaved changes are lost
 - Emitter motion preview (orbit + bob) to test ROT/MT/Trail flags
 
 ### Camera Controls

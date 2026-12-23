@@ -36,8 +36,13 @@ target_include_directories(psb_editor PRIVATE src)
 option(PSB_EDITOR_BUILD_TESTS "Build the tests" OFF)
 if(PSB_EDITOR_BUILD_TESTS)
     enable_testing()
-    add_executable(psb_editor_tests tests/document_tests.cpp src/document.cpp src/document.h)
-    target_link_libraries(psb_editor_tests PRIVATE lu_assets Qt6::Gui)
+    add_executable(psb_editor_tests tests/document_tests.cpp
+        src/main_window.cpp src/main_window.h
+        src/document.cpp src/document.h
+        src/particle_gl_widget.cpp src/particle_gl_widget.h
+        src/texture_editor.cpp src/texture_editor.h)
+    target_link_libraries(psb_editor_tests PRIVATE qt_common lu_assets Qt6::Widgets Qt6::OpenGLWidgets OpenGL::GL)
     target_include_directories(psb_editor_tests PRIVATE src)
     add_test(NAME psb_editor_tests COMMAND psb_editor_tests)
+    set_tests_properties(psb_editor_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 endif()
