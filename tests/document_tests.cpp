@@ -6,6 +6,7 @@
 
 #include "document.h"
 #include "main_window.h"
+#include "texture_editor.h"
 
 #include "forkparticle/peb/peb_reader.h"
 #include "forkparticle/peb/peb_writer.h"
@@ -19,6 +20,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QLabel>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
@@ -68,8 +70,7 @@ static PebFile project() {
     std::memcpy(f.header.data() + 4, v, 12);
     for (const char* name : {"smoke", "off", "Fire"}) {
         PebEmitter e;
-        e.editor_settings.assign(0x1f9, 0);
-        if (!std::strcmp(name, "off")) e.editor_settings[0x1d8] = 1;
+        if (!std::strcmp(name, "off")) e.editor_settings.hidden = 1;
         e.psb = emitter(2);
         e.psb.header_size = 0x70425350;
         std::strcpy(reinterpret_cast<char*>(e.name_raw.data()), name);
@@ -77,7 +78,8 @@ static PebFile project() {
         e.transform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 3, 4, 5, 1};
         f.emitters.push_back(e);
     }
-    f.scene.assign(40, 1);
+    f.scene.timeline_frames = 500;
+    f.scene.lights.resize(1);
     return f;
 }
 
@@ -139,7 +141,7 @@ static void test_project() {
     CHECK(p.emitters[2].psb.textures.size() == 2);
     CHECK(p.emitters[2].transform[13] == 8);
     CHECK(p.emitters[0].psb.anim_track.size() == 1);
-    CHECK(p.scene == project().scene);
+    CHECK(p.scene.timeline_frames == 500 && p.scene.lights.size() == 1);
 
     CHECK(d.exportGameFiles({}, false) == (QStringList{"smoke.psb", "Fire.psb", "thing.txt"}));
     CHECK(!QFile::exists(dir.filePath("smoke.psb")));
@@ -303,6 +305,36 @@ static void test_undo_effect() {
     CHECK(read(dir.filePath("fx.txt")) == before);
 }
 
+// A DDS that is cut short is refused with a message, not shown with what is there.
+static void test_cut_texture() {
+    std::vector<uint8_t> dds(128 + 8, 0);  // 4x4 DXT1: one block
+    auto u32 = [&](size_t at, uint32_t v) { std::memcpy(dds.data() + at, &v, 4); };
+    std::memcpy(dds.data(), "DDS ", 4);
+    u32(4, 124);
+    u32(8, 0x1007);
+    u32(12, 4);
+    u32(16, 4);
+    u32(76, 32);
+    u32(80, 4);
+    std::memcpy(dds.data() + 84, "DXT1", 4);
+
+    QTemporaryDir dir;
+    CHECK(QDir(dir.path()).mkpath("res/forkp/textures/dds"));
+    const QString file = dir.filePath("res/forkp/textures/dds/glow.dds");
+    PsbFile p = psb_parse(psb_write(emitter(1)));
+    auto info = [&] {
+        TextureEditorDialog d(p, dir.path(), {});
+        for (auto* l : d.findChildren<QLabel*>())
+            if (l->text().contains("DXT") || l->text().contains("glow.dds")) return l->text();
+        return QString();
+    };
+    write(file, dds);
+    CHECK(info() == "4x4 DXT");
+    dds.pop_back();
+    write(file, dds);
+    CHECK(info().startsWith("glow.dds cannot be shown. ") && info().contains("cut short"));
+}
+
 int main(int argc, char** argv) {
     // Not the user's settings.
     QTemporaryDir settings;
@@ -316,6 +348,7 @@ int main(int argc, char** argv) {
     test_effect();
     test_project();
     test_package();
+    test_cut_texture();
     if (argc > 1) {
         QFile list(argv[1]);
         CHECK(list.open(QIODevice::ReadOnly));

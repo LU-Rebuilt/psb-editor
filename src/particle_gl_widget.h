@@ -81,6 +81,10 @@ public:
     // Frame all emitters in view (auto-zoom/pan to fit)
     void frameAllEmitters();
 
+signals:
+    // A texture was found but cannot be shown, and why.
+    void textureProblem(const QString& message);
+
 protected:
     void initializeGL() override;
     void resizeGL(int w, int h) override;

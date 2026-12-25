@@ -65,6 +65,8 @@ MainWindow::MainWindow(QWidget* parent)
     // GL particle renderer as central widget
     glWidget_ = new ParticleGLWidget(this);
     setCentralWidget(glWidget_);
+    connect(glWidget_, &ParticleGLWidget::textureProblem, this,
+            [this](const QString& message) { statusBar()->showMessage(message, 15000); });
 
     // Property tree as dock
     auto* treeDock = new QDockWidget("Properties", this);

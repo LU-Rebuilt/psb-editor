@@ -350,6 +350,7 @@ TextureEditorDialog::TextureEditorDialog(lu::assets::PsbFile& psb,
     leftPanel->addLayout(btnLayout);
 
     infoLabel_ = new QLabel;
+    infoLabel_->setWordWrap(true);
     leftPanel->addWidget(infoLabel_);
 
     auto* leftWidget = new QWidget;
@@ -438,6 +439,7 @@ void TextureEditorDialog::loadAtlasImage() {
         try {
             auto dds = lu::assets::dds_parse_header(
                 std::span<const uint8_t>(data, static_cast<size_t>(raw.size())));
+            lu::assets::dds_require_complete(dds);
 
             QImage img;
             if (dds.is_compressed) {
@@ -467,7 +469,9 @@ void TextureEditorDialog::loadAtlasImage() {
             infoLabel_->setText(QString("%1x%2 %3")
                 .arg(dds.width).arg(dds.height)
                 .arg(dds.is_compressed ? "DXT" : "RGBA"));
-        } catch (...) {}
+        } catch (const std::exception& e) {
+            infoLabel_->setText(QFileInfo(path).fileName() + " cannot be shown. " + e.what());
+        }
         break;
     }
 }

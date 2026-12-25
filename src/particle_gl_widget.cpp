@@ -181,6 +181,7 @@ void ParticleGLWidget::loadTextureForEmitter(EmitterInstance& em) {
         if (raw.size() < 4 || data[0] != 'D' || data[1] != 'D' || data[2] != 'S') continue;
         try {
             auto dds = lu::assets::dds_parse_header({data, static_cast<size_t>(raw.size())});
+            lu::assets::dds_require_complete(dds);
             glGenTextures(1, &em.textureId);
             glBindTexture(GL_TEXTURE_2D, em.textureId);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -209,7 +210,10 @@ void ParticleGLWidget::loadTextureForEmitter(EmitterInstance& em) {
             }
             glBindTexture(GL_TEXTURE_2D, 0);
             if (!em.hasTexture) glDeleteTextures(1, &em.textureId);
-        } catch (...) {}
+        } catch (const std::exception& e) {
+            emit textureProblem(QFileInfo(path).fileName() + " cannot be shown. " + e.what());
+            break;
+        }
         if (em.hasTexture) break;
     }
 }
