@@ -4,6 +4,8 @@ Qt6/OpenGL editor for LEGO Universe ForkParticle .psb particle effects.
 
 Part of the [LU-Rebuilt](https://github.com/LU-Rebuilt) project.
 
+![A cartoon fire in the PSB editor, with its settings](docs/images/psb-editor.png)
+
 ## Usage
 
 ```
