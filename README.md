@@ -21,8 +21,10 @@ psb_editor [file.psb|file.txt|file.peb|file.pkg]
 
 All four can be edited and saved. An unedited file comes out byte for byte. Saving an effect also saves the `.psb` files that were changed; saving it in another folder writes all of them there. Projects of version 114 can only be read.
 
+In a project you can change the settings, textures, animation keys and position of each emitter. Adding, removing, renaming and hiding emitters, the points of a path and Particle Studio's scene settings are not possible yet; they are kept as they are. [Working on the PSB editor](docs/developing.md#what-is-missing) has the full list.
+
 **Projects and packages:**
-- *File > Export Game Files* writes the `.txt` and `.psb` files the game needs. Emitters hidden in the project are left out. A project does not hold FACING, LOOP, TRAIL, DIST and the other effect settings, so the `.txt` starts with the game's defaults.
+- *File > Export Game Files* writes the `.txt` and `.psb` files the game needs. Many projects differ from the game's `.psb` files, so exporting one can undo later changes; to change an effect as it is in the game, edit its `.psb` or `.txt`. Emitters hidden in the project are left out. A project does not hold FACING, LOOP, TRAIL, DIST and the other effect settings, so the `.txt` starts with the game's defaults.
 - *File > Extract Package* writes the project, models and textures of a `.pkg` as separate files.
 - *Playback > Show Hidden Emitters* also plays the emitters that are switched off.
 - The preview uses a package's own textures. It does not show the `.x` models.
@@ -58,7 +60,8 @@ All four can be edited and saved. An unedited file comes out byte for byte. Savi
 - Property tree with all PSB fields using official ForkParticle names from MediaFX RE
 - Decoded particle mode: which way the sprites face
 - Flag annotations (path following, spin direction overrides)
-- Point forces (position, strength, radius, repel/attract/turbulence), child emitters (reference assets), custom data chunks and the path curve
+- Point forces: position, strength, radius, repel/attract/turbulence
+- Shown, but not editable: child emitters (reference assets), custom data chunks and the path curve
 - Animation track: fps, flags (which fields are interpolated), and every key's frame and emitter values, all editable; add/remove keys
 - Saving an unedited file reproduces it byte for byte; adding or removing textures or keys lays the file out again in MediaFX's order
 - Color swatches with color picker (double-click)
@@ -104,7 +107,9 @@ cmake -B build
 cmake --build build -j$(nproc)
 ```
 
-Requires Qt6 (Widgets, OpenGLWidgets) and OpenGL.
+Requires CMake 3.25, a C++20 compiler, Qt6 (Widgets, OpenGLWidgets) and OpenGL. CMake downloads the other libraries.
+
+To change the program, read [Working on the PSB editor](docs/developing.md): how it is built up, how to test it, and what is missing.
 
 ## Acknowledgments
 
